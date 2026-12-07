@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import time
 from dataclasses import asdict
@@ -10,11 +11,18 @@ from typing import Any
 from ..api.endpoints import get_latest_videos
 from ..core.exceptions import BiliVideoError
 from ..core.types import LatestVideo, VideoInfo
-from ..messaging.forward import build_video_forward_nodes
+from ..messaging.builders import format_video_info_block
+from ..messaging.forward import (
+    build_private_summary_parts,
+    build_video_forward_nodes,
+    plan_private_summary_pages,
+    private_summary_plain_text,
+)
 from ..services import BiliVideoServices
 from ..subscription.delivery import MAX_ATTEMPTS, DeliveryJob
 from ..subscription.manager import Subscription
 from ._render_helper import render_note_components
+from .dynamic_push import _is_onebot_target
 
 try:
     from astrbot.api.event import MessageChain  # type: ignore[import]
@@ -159,7 +167,49 @@ async def _push_summary(
             return int(job.status == "completed")
 
     try:
-        chain = await _build_summary_chain(services, job)
+        paged_targets = {
+            target for target in job.summary_targets if target in job.summary_private_sent_parts
+        }
+        config = services.config
+        # A manual check may resume an enrolled target, but only the scheduler starts pagination.
+        if (
+            not force
+            and getattr(config, "paginate_private_video_summary", False)
+            and config.enable_forward_message
+            and not config.output_image
+            and job.video_info
+        ):
+            paged_targets.update(
+                target for target in job.summary_targets
+                if target.partition(":")[2].startswith("FriendMessage:")
+                and _is_onebot_target(services, target)
+            )
+        if paged_targets:
+            if not job.summary_private_pages:
+                info = VideoInfo(**job.video_info)
+                job.summary_private_pages = plan_private_summary_pages(
+                    private_summary_plain_text(job.markdown),
+                )
+                job.summary_private_details = f"📺 {info.title}\n\n{format_video_info_block(info)}"
+                job.summary_private_cover = info.normalized_pic
+                private_uin = getattr(config, "private_summary_bot_uin", "") or config.forward_bot_uin
+                job.summary_private_author = [config.forward_bot_name, private_uin]
+            for target in paged_targets:
+                job.summary_private_sent_parts.setdefault(target, 0)
+            if not await _save_progress(services, origin, sub, job):
+                return 0
+        chain = (
+            await _build_summary_chain(services, job)
+            if any(target not in paged_targets for target in job.summary_targets)
+            else []
+        )
+        parts = []
+        if paged_targets:
+            name, uin = job.summary_private_author
+            parts = build_private_summary_parts(
+                job.summary_private_pages, job.summary_private_details, job.summary_private_cover,
+                bot_name=name, bot_uin=uin,
+            )
     except Exception as exc:
         job.summary_error_kind = type(exc).__name__
         services.logger.warning(f"subscription summary rendering failed: {type(exc).__name__}")
@@ -167,7 +217,7 @@ async def _push_summary(
             await _notify_failure(services, origin, sub, job, summary=True)
         return int(job.status == "completed")
 
-    if not await _deliver(services, origin, sub, job, chain, summary=True):
+    if not await _deliver(services, origin, sub, job, chain, summary=True, summary_parts=parts):
         return 0
     if job.summary_targets:
         await _notify_failure(services, origin, sub, job, summary=True)
@@ -182,6 +232,7 @@ async def _deliver(
     chain: list[Any],
     *,
     summary: bool,
+    summary_parts: list[list[Any]] | None = None,
 ) -> bool:
     targets = job.summary_targets if summary else job.basic_targets
     stage = "summary" if summary else "basic video"
@@ -189,6 +240,10 @@ async def _deliver(
         if not await _refresh_targets(services, origin, sub, job):
             return False
         if target in job.withdrawn:
+            continue
+        if summary_parts and target in job.summary_private_sent_parts:
+            if not await _deliver_summary_parts(services, origin, sub, job, target, parts=summary_parts):
+                return False
             continue
         error = await _send_message(services, target, chain, stage)
         if error:
@@ -206,6 +261,35 @@ async def _deliver(
             return False
         services.logger.info(f"subscription {stage} delivery confirmed")
     return await _save_progress(services, origin, sub, job)
+
+
+async def _deliver_summary_parts(
+    services: BiliVideoServices,
+    origin: str,
+    sub: Subscription,
+    job: DeliveryJob,
+    target: str,
+    *,
+    parts: list[list[Any]],
+) -> bool:
+    for index in range(job.summary_private_sent_parts[target], len(parts)):
+        if not await _refresh_targets(services, origin, sub, job):
+            return False
+        if target in job.withdrawn:
+            return True
+        error = await _send_message(services, target, parts[index], "summary part")
+        if error:
+            job.summary_error_kind = error
+            return True
+        job.summary_private_sent_parts[target] = index + 1
+        if index + 1 == len(parts):
+            job.summary_delivered.append(target)
+        if not await _save_progress(services, origin, sub, job):
+            return False
+        services.logger.info("subscription summary part delivery confirmed")
+        if index + 1 < len(parts):
+            await asyncio.sleep(1.6)
+    return True
 
 
 async def _send_message(

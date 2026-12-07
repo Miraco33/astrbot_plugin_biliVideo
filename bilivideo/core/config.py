@@ -145,6 +145,8 @@ class PluginConfig:
 
     # messaging ----------------------------------------------------------
     enable_forward_message: bool = False
+    paginate_private_video_summary: bool = False
+    private_summary_bot_uin: str = ""
     forward_bot_name: str = "BiliVideo 助手"
     forward_bot_uin: str = "0"
     platform_prefix: str = "aiocqhttp"
@@ -247,6 +249,12 @@ class PluginConfig:
             image_width=_coerce_int(flat.get("image_width"), d("image_width"), lo=800, hi=2400),
             enable_forward_message=_coerce_bool(
                 flat.get("enable_forward_message"), d("enable_forward_message")
+            ),
+            paginate_private_video_summary=_coerce_bool(
+                flat.get("paginate_private_video_summary"), d("paginate_private_video_summary")
+            ),
+            private_summary_bot_uin=_coerce_str(
+                flat.get("private_summary_bot_uin"), d("private_summary_bot_uin")
             ),
             forward_bot_name=_coerce_str(flat.get("forward_bot_name"), d("forward_bot_name")),
             forward_bot_uin=_coerce_str(flat.get("forward_bot_uin"), d("forward_bot_uin")),

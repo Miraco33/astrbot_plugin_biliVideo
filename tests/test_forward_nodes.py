@@ -50,6 +50,100 @@ def _info(bvid: str = "BV1test", title: str = "标题") -> VideoInfo:
     return VideoInfo(bvid=bvid, title=title, pic="https://img/x.jpg", owner_name="UP")
 
 
+def test_private_summary_near_limit_uses_one_unlabelled_card() -> None:
+    paragraph = "自然段🙂，保留资料和顺序。\r\n\r\n"
+    markdown = paragraph * (7371 // len(paragraph.encode("utf-8")))
+    markdown += "x" * (7371 - len(markdown.encode("utf-8")))
+    nodes, = forward.plan_private_summary_pages(markdown)
+    assert "".join(nodes) == f"📝 AI 视频总结\n\n{markdown}"
+    assert all(node.endswith("\r\n\r\n") for node in nodes[:-1])
+    assert all(len(node.encode("utf-8")) <= 1800 for node in nodes)
+
+
+def test_private_summary_groups_sample_sized_paragraphs_into_five_nodes() -> None:
+    sizes = [89, 442, 455, 408, 530, 527, 495, 485, 560, 676, 683, 517, 1480]
+    paragraphs = [str(index % 10) * (size - 4) + "\r\n\r\n" for index, size in enumerate(sizes)]
+    nodes, = forward.plan_private_summary_pages("".join(paragraphs))
+    assert nodes == [
+        "📝 AI 视频总结\n\n" + "".join(paragraphs[:4]),
+        "".join(paragraphs[4:7]),
+        "".join(paragraphs[7:10]),
+        "".join(paragraphs[10:12]),
+        paragraphs[12],
+    ]
+
+
+def test_private_summary_renders_formatting_without_losing_links_or_code() -> None:
+    markdown = (
+        "## 标题 #保留\r\n\r\n"
+        "一段 **粗体**、*斜体*、`#cache` 和 [来源](https://example.test/notes)。\r\n\r\n"
+        "- 第一项 \r\n"
+        "- ![封面](https://example.test/cover.png)\r\n\r\n"
+        "3. 第三项\r\n"
+        "4. <https://example.test/>\r\n\r\n"
+        "```shell\r\n# literal comment\r\n**literal**\r\n```\r\n"
+    )
+    assert forward.private_summary_plain_text(markdown) == (
+        "标题 #保留\n\n"
+        "一段 粗体、斜体、#cache 和 来源 (https://example.test/notes)。\n\n"
+        "· 第一项\n"
+        "· 封面 (https://example.test/cover.png)\n\n"
+        "3. 第三项\n"
+        "4. https://example.test/\n\n"
+        "# literal comment\n**literal**"
+    )
+
+
+def test_private_summary_plain_display_stays_within_single_card_budget() -> None:
+    sizes = [89, 442, 455, 408, 530, 527, 495, 485, 560, 676, 683, 517, 1504]
+    sections = []
+    for index, size in enumerate(sizes):
+        source = f"## Section {index}\n" + "- short item\n" * (2 if index < 7 else 1)
+        sections.append(source + "- " + "x" * (size - len(source) - 4) + "\n\n")
+    markdown = "".join(sections)
+    assert len(markdown.encode("utf-8")) == 7371
+    plain = forward.private_summary_plain_text(markdown)
+    nodes, = forward.plan_private_summary_pages(plain)
+    text = "".join(nodes)
+    assert len(nodes) == 5
+    assert len(text.encode("utf-8")) <= 7400
+    assert text.count("· ") == 33
+    assert "## " not in text
+
+
+def test_private_summary_breaks_oversized_paragraph_at_natural_boundaries() -> None:
+    line = "前一行🙂" * 160 + "。\n"
+    sentence = "下一句🙂" * 100 + "！”"
+    indivisible = "完整句子🙂" * 145 + "。"
+    markdown = line + sentence + sentence + indivisible
+    nodes, = forward.plan_private_summary_pages(markdown)
+    assert "".join(nodes) == f"📝 AI 视频总结\n\n{markdown}"
+    assert nodes[1:] == [line, sentence, sentence, indivisible]
+    assert len(indivisible.encode("utf-8")) > 1800
+
+
+def test_private_summary_above_limit_uses_bounded_cards_without_losing_bytes() -> None:
+    paragraph = "自然段🙂，保留资料和顺序。\n\n"
+    markdown = paragraph * 250
+    pages = forward.plan_private_summary_pages(markdown)
+    assert len(pages) > 1
+    for index, page in enumerate(pages, 1):
+        assert page[0].startswith(f"第 {index} 部分\n\n")
+        assert len(page) <= 2
+        assert all(len(node.encode("utf-8")) <= 700 for node in page)
+    text = "".join(page[0].split("\n\n", 1)[1] + "".join(page[1:]) for page in pages)
+    assert text == f"📝 AI 视频总结\n\n{markdown}"
+
+
+def test_private_summary_keeps_indivisible_sentence_on_dedicated_card() -> None:
+    sentence = "独立长句🙂" * 500 + "。\n"
+    markdown = sentence + ("后续段落。\n\n" * 100)
+    pages = forward.plan_private_summary_pages(markdown)
+    assert pages[1] == ["第 2 部分\n\n", sentence]
+    text = "".join(page[0].split("\n\n", 1)[1] + "".join(page[1:]) for page in pages)
+    assert text == f"📝 AI 视频总结\n\n{markdown}"
+
+
 def test_raises_without_astrbot(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(forward, "Node", None)
     with pytest.raises(RuntimeError):

@@ -215,6 +215,18 @@
         "description": "合并转发模式",
         "hint": "将视频信息+总结打包为聊天记录形式"
       },
+      "paginate_private_video_summary": {
+        "type": "bool",
+        "default": false,
+        "description": "OneBot 私聊订阅摘要分卡发送",
+        "hint": "仅自动视频订阅、合并转发开启且图片输出关闭时生效。视频资料和封面用普通消息发送，摘要以纯文本优先放进一张合并卡，过长时按段落或句界分卡。"
+      },
+      "private_summary_bot_uin": {
+        "type": "string",
+        "default": "",
+        "description": "私聊摘要分卡发送者 QQ",
+        "hint": "填写发送机器人的 QQ 号；留空时使用合并转发显示 QQ。"
+      },
       "forward_bot_name": {
         "type": "string",
         "default": "BiliVideo 助手",

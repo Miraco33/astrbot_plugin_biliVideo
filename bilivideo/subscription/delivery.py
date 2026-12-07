@@ -30,6 +30,12 @@ class DeliveryJob:
     summary_attempts: int = 0
     summary_next_retry_at: float = 0
     summary_error_kind: str = ""
+    summary_private_pages: list[list[str]] = field(default_factory=list)
+    summary_private_details: str = ""
+    summary_private_cover: str = ""
+    summary_private_author: list[str] = field(default_factory=list)
+    # Each target acknowledges a contiguous prefix, starting with the video details.
+    summary_private_sent_parts: dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def from_mapping(cls, raw: dict[str, Any]) -> DeliveryJob:

@@ -249,6 +249,8 @@ AI 先调用 `bilibili_search_list` 搜索，再调用 `bilibili_search_download
 | `enable_miniapp_detect` | `false` | 自动识别群内 B 站链接 |
 | `detect_auto_summary` | `false` | 识别后自动生成总结 |
 | `enable_forward_message` | `false` | 总结合并转发(聊天记录形式) |
+| `paginate_private_video_summary` | `false` | 合并转发开启、图片输出关闭时，自动订阅的 OneBot 私聊先发普通图文视频资料。摘要在 QQ 中显示为纯文本，保留链接和原始 Markdown 存档。含标题不超过 7,400 UTF-8 字节时使用一张合并卡，每个节点尽量在 1,800 字节内合并相邻段落。更长的摘要按段落或句界分卡。重试从未确认的部分继续。 |
+| `private_summary_bot_uin` | `""` | 私聊摘要分卡显示的机器人 QQ 号，留空时沿用 `forward_bot_uin`。 |
 | `enable_auto_split` | `true` | 长视频自动分图 |
 | `max_cards_per_image` | `6` | 每张图最大章节卡片数 |
 | `image_width` | `900` | 图片宽度像素，推荐 850~1000 以适配聊天窗口 |

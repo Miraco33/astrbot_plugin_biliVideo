@@ -15,6 +15,8 @@ from bilivideo.core.types import LatestVideo, VideoInfo
 from bilivideo.handlers import scheduled_push as push
 from bilivideo.handlers import subscription as commands
 from bilivideo.handlers.dynamic_push import DynamicCheckResult
+from bilivideo.messaging import forward
+from bilivideo.messaging.builders import format_video_info_block
 from bilivideo.subscription.delivery import MAX_ATTEMPTS
 from bilivideo.subscription.manager import SubscriptionManager
 
@@ -53,6 +55,87 @@ async def seed(services):
 
 async def job_of(services):
     return (await services.subscription_manager.get_delivery_jobs(ORIGIN, MID))[0]
+
+
+@pytest.mark.asyncio
+async def test_private_summary_pages_resume_without_resending_details_or_other_target(
+    services, tmp_path, monkeypatch,
+):
+    sub = await seed(services)
+    private = "onebot:FriendMessage:synthetic-user"
+    group = "onebot:GroupMessage:synthetic-group"
+    for target in (private, group):
+        await services.subscription_manager.add_push_target(target)
+    config = services.config
+    config.paginate_private_video_summary = True
+    config.enable_forward_message = True
+    config.output_image = False
+    config.forward_bot_name = "Synthetic bot"
+    config.forward_bot_uin = "0"
+    config.private_summary_bot_uin = "123456"
+    services.astrbot_context.get_platform_inst = lambda _: SimpleNamespace(
+        meta=lambda: SimpleNamespace(name="aiocqhttp"),
+    )
+    info = VideoInfo(
+        bvid=VIDEO.bvid, title=VIDEO.title, pic="https://example.test/cover.jpg",
+        desc="Synthetic video description", owner_name="Synthetic uploader", view=1729, like=83,
+    )
+    markdown = "## 开头\n\n" + "原始内容🙂\n\n" * 500 + "结尾"
+    services.orchestrator.generate.return_value = SimpleNamespace(markdown=markdown, video_info=info)
+    monkeypatch.setattr(forward, "Plain", lambda text: text)
+    monkeypatch.setattr(forward, "Node", lambda **kwargs: kwargs)
+    monkeypatch.setattr(forward, "Nodes", lambda **kwargs: kwargs)
+    monkeypatch.setattr(forward, "Image", SimpleNamespace(fromURL=lambda url: ("image", url)))
+    monkeypatch.setattr(push, "build_video_forward_nodes", lambda *_args, **_kwargs: "legacy-summary")
+
+    calls = []
+    fail_second = True
+
+    async def send(target, message):
+        part = message["chain"]
+        calls.append((target, part))
+        if target == private and isinstance(part[0], dict) and fail_second:
+            text = part[0]["nodes"][0]["content"][0]
+            if text.startswith("第 2 部分"):
+                assert (await job_of(services)).summary_private_sent_parts[private] == 2
+                return False
+        return True
+
+    services.astrbot_context.send_message.side_effect = send
+    assert await push.push_callback(services, ORIGIN, sub) == 0
+    stored = await job_of(services)
+    assert stored.summary_delivered == [group]
+    assert stored.summary_private_sent_parts == {private: 2}
+    pages = stored.summary_private_pages
+    assert stored.markdown == markdown
+    assert len(pages) > 2
+    assert all(len(page) <= 2 and sum(len(text.encode("utf-8")) for text in page) <= 1400 for page in pages)
+    assert all(len(text.encode("utf-8")) <= 700 for page in pages for text in page)
+    assert "".join(page[0].split("\n\n", 1)[1] + "".join(page[1:]) for page in pages) == (
+        f"📝 AI 视频总结\n\n{markdown.removeprefix('## ')}"
+    )
+    details = f"📺 {info.title}\n\n{format_video_info_block(info)}"
+    assert stored.summary_private_details == details
+    assert (private, [("image", info.normalized_pic), details]) in calls
+    assert (group, ["legacy-summary"]) in calls
+    text_only, *_ = forward.build_private_summary_parts(pages, details, "", bot_name="", bot_uin="")
+    assert text_only == [details]
+
+    services.subscription_manager = SubscriptionManager(str(tmp_path))
+    config.paginate_private_video_summary = False
+    config.private_summary_bot_uin = "654321"
+    calls.clear()
+    fail_second = False
+    assert await push.push_callback(services, ORIGIN, sub, force=True) == 1
+    assert await push.push_callback(services, ORIGIN, sub, force=True) == 0
+    stored = await job_of(services)
+    assert stored.summary_delivered == [group, private]
+    assert stored.summary_private_sent_parts == {private: len(pages) + 1}
+    assert [part[0]["nodes"][0]["content"][0] for target, part in calls if target == private] == [
+        page[0] for page in pages[1:]
+    ]
+    assert all(node["uin"] == "123456" for _, part in calls for node in part[0]["nodes"])
+    services.orchestrator.generate.assert_awaited_once()
 
 
 def sent_messages(services):
