@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 from collections.abc import AsyncIterator
 
 from ..api.endpoints import get_latest_videos, search_uploader_by_name
@@ -35,8 +37,10 @@ async def handle_summary(services: BiliVideoServices, event: object) -> AsyncIte
     raw_msg = getattr(event, "message_str", "") or ""
     video_url = _extract_video_url(raw_msg, event)
     if not video_url:
+        video_url = await _extract_quoted_forward_url(event)
+    if not video_url:
         yield event.plain_result(  # type: ignore[attr-defined]
-            "❌ 请提供视频链接\n用法: /总结 <B站视频链接>\n"
+            "❌ 请提供视频链接或引用包含视频链接的转发消息\n用法: /总结 <B站视频链接>\n"
             "示例: /总结 https://www.bilibili.com/video/BV1xx..."
         )
         return
@@ -226,6 +230,67 @@ def _extract_video_url(raw_msg: str, event: object) -> str:
     if bvid:
         return f"https://www.bilibili.com/video/{bvid}"
     return ""
+
+def _quoted_forward_id(event: object) -> str | None:
+    message = getattr(getattr(event, "message_obj", None), "message", ()) or ()
+    for reply in message:
+        if (getattr(reply, "type", "") or "").lower() != "reply":
+            continue
+        for component in getattr(reply, "chain", ()) or ():
+            kind = (getattr(component, "type", "") or "").lower()
+            if kind == "forward":
+                resid = getattr(component, "id", None)
+            elif kind == "json":
+                data = getattr(component, "data", None)
+                if isinstance(data, str):
+                    try:
+                        data = json.loads(data)
+                    except ValueError:
+                        continue
+                if not isinstance(data, dict) or data.get("app") != "com.tencent.multimsg":
+                    continue
+                meta = data.get("meta")
+                detail = meta.get("detail") if isinstance(meta, dict) else None
+                resid = detail.get("resid") if isinstance(detail, dict) else None
+            else:
+                continue
+            if isinstance(resid, str) and resid.strip():
+                return resid
+    return None
+
+
+async def _extract_quoted_forward_url(event: object) -> str:
+    """Read the Bilibili link inside an explicitly quoted OneBot archive."""
+    call_action = getattr(getattr(event, "bot", None), "call_action", None)
+    if not callable(call_action) or not (resid := _quoted_forward_id(event)):
+        return ""
+    try:
+        result = await asyncio.wait_for(call_action("get_forward_msg", id=resid), timeout=10)
+    except Exception as exc:
+        logger.warning(f"quoted forward lookup failed: {type(exc).__name__}")
+        return ""
+    messages = result.get("messages") if isinstance(result, dict) else None
+    if not isinstance(messages, list):
+        return ""
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content", message.get("message"))
+        if not isinstance(content, list):
+            continue
+        for segment in content:
+            if not isinstance(segment, dict) or segment.get("type") != "text":
+                continue
+            data = segment.get("data")
+            text = data.get("text") if isinstance(data, dict) else None
+            if not isinstance(text, str):
+                continue
+            if url := extract_long_url(text) or extract_short_url(text):
+                return url
+            if not extract_url(text) and (bvid := extract_bvid(text)):
+                return f"https://www.bilibili.com/video/{bvid}"
+    return ""
+
 
 async def _canonicalize_video_url(services: BiliVideoServices, video_url: str) -> str:
     if detect_platform(video_url) != "bilibili":

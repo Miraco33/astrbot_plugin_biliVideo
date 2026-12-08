@@ -14,6 +14,7 @@ clear stages:
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
 
 from ..access.control import is_allowed
@@ -51,16 +52,16 @@ async def handle_auto_detect(
 
     ctx = parse_event(event)
 
+    # parse_event includes leading @ placeholders in plain_text.
+    if re.match(r"^(?:@\S+\s+)*/", ctx.plain_text):
+        return
+
     # Hard intercept: any message with reply markers is *not* a paste.
     if looks_like_quoted_message(ctx.raw_message, ctx.plain_text) or ctx.is_reply:
         triggers = TriggerSet(services.config.trigger_keywords)
         if not triggers.matches(ctx.plain_text):
             services.logger.debug("auto-detect skip: quoted message without trigger")
             return
-
-    # Skip command messages
-    if ctx.plain_text.strip().startswith("/"):
-        return
 
     if not is_allowed(getattr(event, "unified_msg_origin", ""), config=services.config):
         return

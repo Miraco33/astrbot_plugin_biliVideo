@@ -138,8 +138,10 @@ class BiliVideoPlugin(Star):
         async for resp in handlers.handle_youtube_logout(self._services, event):
             yield resp
 
-    @filter.command("总结", alias={"bv", "BiliVideo", "视频总结"})
+    @filter.command("总结", alias={"bv", "BiliVideo", "视频总结", "总结一下"})
     async def cmd_summary(self, event: AstrMessageEvent) -> AsyncIterator[object]:
+        # AstrBot treats this flag as a request already handled by a plugin.
+        event.should_call_llm(True)
         async for resp in handlers.handle_summary(self._services, event):
             yield resp
 
