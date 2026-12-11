@@ -111,6 +111,7 @@ class PluginConfig:
 
     # general -----------------------------------------------------------
     debug_mode: bool = False
+    login_alert_target: str = ""
     processing_timeout: int = 300
     user_cooldown_seconds: int = 8
 
@@ -199,6 +200,7 @@ class PluginConfig:
         d = cls._default
         return cls(
             debug_mode=_coerce_bool(flat.get("debug_mode"), d("debug_mode")),
+            login_alert_target=_coerce_str(flat.get("login_alert_target"), d("login_alert_target")),
             processing_timeout=_coerce_int(
                 flat.get("processing_timeout"), d("processing_timeout"), lo=60, hi=1800
             ),

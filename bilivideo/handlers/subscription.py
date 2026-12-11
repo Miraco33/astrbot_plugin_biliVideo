@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
+from collections import Counter
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
 
 from ..api.endpoints import (
     get_latest_videos,
@@ -13,22 +12,12 @@ from ..api.endpoints import (
     search_uploader_by_name,
 )
 from ..core.exceptions import BiliVideoError
-from ..parsing.url_extractor import extract_uid
+from ..parsing.url_extractor import extract_bvid, extract_uid
 from ..services import BiliVideoServices
-from ..subscription.manager import Subscription
 from ._utils import parse_command_args, require_access
-from .dynamic_push import DynamicCheckResult, check_dynamics
-from .scheduled_push import push_callback
+from .scheduled_push import retry_video_delivery
 
 _SAVE_FAILED_MESSAGE = "❌ 订阅数据保存失败,请稍后重试"
-
-
-@dataclass(slots=True)
-class _ManualCheckCounts:
-    delivered: int = 0
-    pending: int = 0
-    exhausted: int = 0
-    failed: int = 0
 
 
 @require_access
@@ -87,7 +76,7 @@ async def handle_subscribe(services: BiliVideoServices, event: object) -> AsyncI
         yield event.plain_result(_SAVE_FAILED_MESSAGE)  # type: ignore[attr-defined]
         return
     if added:
-        mode = "已开启自动推送" if services.config.enable_auto_push else "发送 /检查更新 手动检查"
+        mode = "已开启自动推送" if services.config.enable_auto_push else "自动推送未启用"
         yield event.plain_result(  # type: ignore[attr-defined]
             f"✅ 已订阅 UP主【{name}】(UID:{mid}) 的新视频和动态。{mode}。"
         )
@@ -151,58 +140,49 @@ async def handle_list_subscriptions(
 async def handle_check_updates(
     services: BiliVideoServices, event: object
 ) -> AsyncIterator[object]:
-    origin = getattr(event, "unified_msg_origin", "")
-    subs = await services.subscription_manager.get_subscriptions(origin)
-    if not subs:
-        yield event.plain_result("📋 当前没有订阅任何UP主,无法检查更新")  # type: ignore[attr-defined]
+    args = parse_command_args(getattr(event, "message_str", "") or "")
+    if args and extract_bvid(args) != args:
+        yield event.plain_result("请输入一个完整 BV 号。用法：/重试视频 <BV号>")  # type: ignore[attr-defined]
         return
-    yield event.plain_result(  # type: ignore[attr-defined]
-        f"🔍 正在检查 {len(subs)} 个UP主的新视频和动态，并重试未完成的投递。"
-    )
-    video, dynamic = await asyncio.gather(
-        _check_subscriptions(services, origin, subs, dynamic=False),
-        _check_subscriptions(services, origin, subs, dynamic=True),
-    )
-    delivered = video.delivered + dynamic.delivered
-    pending = video.pending + dynamic.pending
-    exhausted = video.exhausted + dynamic.exhausted
-    failed = video.failed + dynamic.failed
-    issues = f"另有 {failed} 项检查未完成。" if failed else ""
-    yield event.plain_result(  # type: ignore[attr-defined]
-        f"✅ 检查结束。本次确认完成投递 {delivered} 个"
-        f"（视频 {video.delivered} 个，动态 {dynamic.delivered} 个）。"
-        f"待重试 {pending} 个，自动重试耗尽 {exhausted} 个。{issues}"
-    )
 
-
-async def _check_subscriptions(
-    services: BiliVideoServices, origin: str, subs: list[Subscription], *, dynamic: bool,
-) -> _ManualCheckCounts:
-    counts = _ManualCheckCounts()
+    origin = getattr(event, "unified_msg_origin", "")
     manager = services.subscription_manager
-    check = check_dynamics if dynamic else push_callback
-    get_jobs = manager.get_dynamic_jobs if dynamic else manager.get_delivery_jobs
-    source = "dynamic" if dynamic else "video"
-    for index, sub in enumerate(subs):
-        if index:
-            await asyncio.sleep(2)
-        try:
-            result = await check(services, origin, sub, force=True)
-        except Exception as exc:
-            services.logger.warning(f"manual {source} subscription check failed: {type(exc).__name__}")
-            counts.failed += 1
+    subs = await manager.get_subscriptions(origin)
+    if not subs:
+        yield event.plain_result("📋 当前会话没有订阅记录。")  # type: ignore[attr-defined]
+        return
+
+    if args:
+        matches = [
+            sub.mid for sub in subs if await manager.get_delivery_job(origin, sub.mid, args) is not None
+        ]
+        if len(matches) != 1:
+            message = "当前会话未找到该视频的投递任务。" if not matches else "找到多个同名任务，未执行重试。"
+            yield event.plain_result(message)  # type: ignore[attr-defined]
+            return
+        job = await retry_video_delivery(services, origin, matches[0], args)
+        if job is None:
+            message = f"暂时无法重试 {args}，请确认订阅和消息平台状态。"
+        elif job.status == "completed":
+            message = f"{args} 的投递任务已完成，没有待补发部分。"
+        elif job.status == "cancelled":
+            message = f"{args} 的投递任务已取消。"
         else:
-            if isinstance(result, DynamicCheckResult):
-                counts.delivered += result.delivered
-                counts.failed += result.discovery_failed
-            else:
-                counts.delivered += result
-        try:
-            jobs = await get_jobs(origin, sub.mid)
-        except OSError as exc:
-            services.logger.warning(f"manual {source} queue read failed: {type(exc).__name__}")
-            counts.failed += 1
-        else:
-            counts.pending += sum(job.status in {"pending", "retry"} for job in jobs)
-            counts.exhausted += sum(job.status == "exhausted" for job in jobs)
-    return counts
+            detail = job.summary_error_kind or job.error_kind
+            message = f"{args} 仍有未确认投递。"
+            if detail:
+                message += f"错误类型：{detail}。"
+        yield event.plain_result(message)  # type: ignore[attr-defined]
+        return
+
+    video: Counter[str] = Counter()
+    dynamic: Counter[str] = Counter()
+    for sub in subs:
+        video.update(job.status for job in await manager.get_delivery_jobs(origin, sub.mid))
+        dynamic.update(job.status for job in await manager.get_dynamic_jobs(origin, sub.mid))
+    yield event.plain_result(  # type: ignore[attr-defined]
+        f"📋 订阅队列状态（{len(subs)} 个 UP 主）\n"
+        f"视频待投递 {video['pending'] + video['retry']} 个，自动重试耗尽 {video['exhausted']} 个。\n"
+        f"动态待投递 {dynamic['pending'] + dynamic['retry']} 个，自动重试耗尽 {dynamic['exhausted']} 个。\n"
+        "补发指定视频：/重试视频 <BV号>"
+    )

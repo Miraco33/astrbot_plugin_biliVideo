@@ -25,8 +25,7 @@ def _header_node(text: str, *, bot_name: str, bot_uin: str) -> Any:
 
 
 PRIVATE_SUMMARY_CARD_BYTES = 7400
-PRIVATE_SUMMARY_SINGLE_NODE_BYTES = 1800
-PRIVATE_SUMMARY_PAGED_NODE_BYTES = 700
+PRIVATE_SUMMARY_NODE_BYTES = 1800
 _PARAGRAPH_END = re.compile(r"\r?\n(?:[ \t]*\r?\n)+")
 _SENTENCE_END = re.compile(
     r"""(?:[。！？]+[」』）】”’"']*|[.!?]+[)"'”’\]]*(?=\s|$))[ \t\r\n]*"""
@@ -124,7 +123,7 @@ def plan_private_summary_pages(markdown: str) -> list[list[str]]:
     """Prefer one card and keep each indivisible source passage intact."""
     text = f"📝 AI 视频总结\n\n{markdown}"
     single_card = len(text.encode("utf-8")) <= PRIVATE_SUMMARY_CARD_BYTES
-    node_bytes = PRIVATE_SUMMARY_SINGLE_NODE_BYTES if single_card else PRIVATE_SUMMARY_PAGED_NODE_BYTES
+    node_bytes = PRIVATE_SUMMARY_NODE_BYTES
     nodes: list[str] = []
     node = ""
     for unit in _private_summary_units(text, node_bytes):
@@ -142,17 +141,23 @@ def plan_private_summary_pages(markdown: str) -> list[list[str]]:
     index = 0
     while index < len(nodes):
         label = f"第 {len(pages) + 1} 部分\n\n"
-        first = nodes[index]
-        index += 1
-        if len((label + first).encode("utf-8")) > node_bytes:
-            # Put the label in its own node. An indivisible long sentence
-            # gets a dedicated card even when it exceeds the normal budget.
-            pages.append([label, first])
-            continue
-        page = [label + first]
-        if index < len(nodes) and len(nodes[index].encode("utf-8")) <= node_bytes:
-            page.append(nodes[index])
+        remaining = PRIVATE_SUMMARY_CARD_BYTES - len(label.encode("utf-8"))
+        page: list[str] = []
+        while index < len(nodes):
+            node = nodes[index]
+            size = len(node.encode("utf-8"))
+            if page and (size > remaining or size > node_bytes):
+                break
+            page.append(node)
             index += 1
+            remaining -= size
+            if size > node_bytes:
+                # Keep an indivisible long sentence on its own card.
+                break
+        if len((label + page[0]).encode("utf-8")) <= node_bytes:
+            page[0] = label + page[0]
+        else:
+            page.insert(0, label)
         pages.append(page)
     return pages
 

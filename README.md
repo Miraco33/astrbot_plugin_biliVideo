@@ -146,6 +146,8 @@ apt install -y fonts-noto-cjk    # 或 fonts-wqy-zenhei
 | `/B站登录` | 首次登录或 B 站确认旧会话失效后重新扫码 |
 | `/B站登出` | 清除登录状态 |
 
+在通用设置填写 `login_alert_target`，可将登录失效提醒发到一个 OneBot QQ 私聊。使用目标私聊的 `/sid` 获取完整会话标识。插件每小时核验一次已保存的 B 站登录，确认失效后只提醒一次。发送未获平台回执时，下轮会重试。主动登出或暂时无法核验时不提醒，确认重新登录后才会再次提醒。留空关闭。
+
 ### 订阅
 
 | 命令 | 说明 |
@@ -153,7 +155,8 @@ apt install -y fonts-noto-cjk    # 或 fonts-wqy-zenhei
 | `/订阅 <UP>` | 订阅 UP 主的新视频和公开动态 |
 | `/取消订阅 <UP>` | 取消订阅 |
 | `/订阅列表` | 查看当前订阅 |
-| `/检查更新` | 检查新视频并重试失败任务；按已配置目标投递 |
+| `/检查更新` | 只读查看当前会话的视频和动态投递队列 |
+| `/重试视频 <BV号>` 或 `/检查更新 <BV号>` | 按已配置目标重试当前会话中指定视频未确认的投递 |
 
 ### 推送目标
 
@@ -250,7 +253,7 @@ AI 先调用 `bilibili_search_list` 搜索，再调用 `bilibili_search_download
 | `enable_miniapp_detect` | `false` | 自动识别群内 B 站链接 |
 | `detect_auto_summary` | `false` | 识别后自动生成总结 |
 | `enable_forward_message` | `false` | 总结合并转发(聊天记录形式) |
-| `paginate_private_video_summary` | `false` | 合并转发开启、图片输出关闭时，自动订阅的 OneBot 私聊先发普通图文视频资料。摘要在 QQ 中显示为纯文本，保留链接和原始 Markdown 存档。含标题不超过 7,400 UTF-8 字节时使用一张合并卡，每个节点尽量在 1,800 字节内合并相邻段落。更长的摘要按段落或句界分卡。重试从未确认的部分继续。 |
+| `paginate_private_video_summary` | `false` | 合并转发开启、图片输出关闭时，自动订阅的 OneBot 私聊先发普通图文视频资料。摘要在 QQ 中显示为纯文本，保留链接和原始 Markdown 存档。含标题不超过 7,400 UTF-8 字节时使用一张合并卡，每个节点尽量在 1,800 字节内合并相邻段落。更长的摘要按段落或句界分卡，每张卡（含分段标签）按同样的 7,400 字节预算装载；不可拆分的超长句单独成卡。重试沿用已保存的分卡方案，从未确认的部分继续。 |
 | `private_summary_bot_uin` | `""` | 私聊摘要分卡显示的机器人 QQ 号，留空时沿用 `forward_bot_uin`。 |
 | `enable_auto_split` | `true` | 长视频自动分图 |
 | `max_cards_per_image` | `6` | 每张图最大章节卡片数 |

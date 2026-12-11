@@ -49,6 +49,29 @@ async def push_callback(
         return await _push_if_new(services, origin, fresh, force=force)
 
 
+async def retry_video_delivery(
+    services: BiliVideoServices, origin: str, mid: str, bvid: str,
+) -> DeliveryJob | None:
+    """Retry only an existing video under the scheduler's delivery lock."""
+    if services.astrbot_context is None or MessageChain is None or Plain is None:
+        services.logger.error("subscription delivery unavailable")
+        return None
+    async with services.push_locks.acquire((origin, mid)):
+        manager = services.subscription_manager
+        sub = await manager.get_subscription(origin, mid)
+        if sub is None:
+            return None
+        job = await manager.get_delivery_job(origin, mid, bvid)
+        if job is None or job.status in {"completed", "cancelled"}:
+            return job
+        if job.basic_targets:
+            await _push_basic(services, origin, sub, job, force=True)
+        job = await manager.get_delivery_job(origin, mid, bvid)
+        if job is not None and job.status not in {"completed", "cancelled"} and job.summary_targets:
+            await _push_summary(services, origin, sub, job, force=True)
+        return await manager.get_delivery_job(origin, mid, bvid)
+
+
 async def _push_if_new(
     services: BiliVideoServices,
     origin: str,
@@ -171,10 +194,8 @@ async def _push_summary(
             target for target in job.summary_targets if target in job.summary_private_sent_parts
         }
         config = services.config
-        # A manual check may resume an enrolled target, but only the scheduler starts pagination.
         if (
-            not force
-            and getattr(config, "paginate_private_video_summary", False)
+            getattr(config, "paginate_private_video_summary", False)
             and config.enable_forward_message
             and not config.output_image
             and job.video_info
@@ -341,7 +362,7 @@ async def _notify_failure(
         "自动重试次数已用完。" if attempts >= MAX_ATTEMPTS else "任务已保留，将自动重试。"
     )
     title = job.video.get("title", job.bvid)
-    chain = [Plain(f"⚠️ 《{title}》{failure}。{state}可在订阅会话发送 /检查更新 重试。")]
+    chain = [Plain(f"⚠️ 《{title}》{failure}。{state}可在订阅会话发送 /重试视频 {job.bvid}。")]
     for target in targets:
         if not await _refresh_targets(services, origin, sub, job):
             return

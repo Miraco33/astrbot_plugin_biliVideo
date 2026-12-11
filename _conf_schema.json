@@ -9,6 +9,12 @@
         "description": "调试模式",
         "hint": "开启后输出 DEBUG 级别日志，正常使用请关闭"
       },
+      "login_alert_target": {
+        "type": "string",
+        "default": "",
+        "description": "B站登录失效提醒私聊",
+        "hint": "填写 OneBot QQ 私聊 /sid 返回的完整会话标识。每小时核验已保存的 B 站登录，确认失效时提醒一次；留空关闭。"
+      },
       "processing_timeout": {
         "type": "int",
         "default": 300,

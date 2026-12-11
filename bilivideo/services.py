@@ -30,12 +30,15 @@ from .render.chain import RenderChain
 from .search import SearchService
 from .subscription.manager import SubscriptionManager
 from .subscription.scheduler import CheckScheduler
+from .subscription.store import JsonStore
 from .summarize.orchestrator import SummaryOrchestrator
 from .transcription.astrbot_provider import AstrBotSTTFallback
 from .transcription.bcut_provider import BCutTranscriber
 from .transcription.pipeline import TranscriptPipeline
 
 BILIBILI_SESSION_CHECK_TIMEOUT = 5
+BILIBILI_LOGIN_ALERT_STARTUP_DELAY = 15
+BILIBILI_LOGIN_ALERT_INTERVAL = 3600
 
 
 class BilibiliSessionStatus(Enum):
@@ -67,6 +70,9 @@ class BiliVideoServices:
         Path(data_dir).mkdir(parents=True, exist_ok=True)
         Path(data_dir, "images").mkdir(parents=True, exist_ok=True)
         self.runtime_state = RuntimeState(data_dir)
+        self._login_alert_state = JsonStore(Path(data_dir) / "login_alert_state.json", default={})
+        self._login_alert_task: asyncio.Task[None] | None = None
+        self._login_alert_received = False
 
         # Auth + cookies
         self.cookies = CookieJar(data_dir)
@@ -209,6 +215,77 @@ class BiliVideoServices:
                 return BilibiliSessionStatus.EXPIRED
         return BilibiliSessionStatus.UNVERIFIED
 
+    def start_login_alert(self) -> None:
+        target = self.config.login_alert_target
+        if not target or self._login_alert_task is not None:
+            return
+        parts = target.split(":")
+        if (
+            len(parts) != 3 or parts[1] != "FriendMessage" or not all(parts)
+            or any(char.isspace() for char in target) or not parts[2].isascii() or not parts[2].isdigit()
+            or len(parts[2]) > 20 or not int(parts[2])
+        ):
+            self.logger.warning("Bilibili login alert disabled: expected a private QQ OneBot target")
+            return
+        self._login_alert_task = asyncio.create_task(self._run_login_alert(parts[0], int(parts[2])))
+        self.logger.info("Bilibili login alert watcher started")
+
+    async def _run_login_alert(self, platform_id: str, user_id: int) -> None:
+        await asyncio.sleep(BILIBILI_LOGIN_ALERT_STARTUP_DELAY)
+        first_check = True
+        while True:
+            try:
+                await self._check_login_alert(platform_id, user_id, report_status=first_check)
+            except Exception as exc:
+                self.logger.warning(f"Bilibili login alert check failed: {type(exc).__name__}")
+            first_check = False
+            await asyncio.sleep(BILIBILI_LOGIN_ALERT_INTERVAL)
+
+    async def _check_login_alert(
+        self, platform_id: str, user_id: int, *, report_status: bool = False,
+    ) -> None:
+        checked_cookies = self.http_client.cookies
+        status = await self.check_bilibili_session()
+        if report_status:
+            self.logger.info(f"Bilibili login alert initial check: {status.value}")
+        if status not in {BilibiliSessionStatus.VALID, BilibiliSessionStatus.EXPIRED}:
+            return
+        sent = (await self._login_alert_state.read()).get("sent") is True
+        if checked_cookies is not self.http_client.cookies or not self.is_logged_in():
+            return
+        if status is BilibiliSessionStatus.VALID:
+            self._login_alert_received = False
+            if sent:
+                await self._login_alert_state.mutate(lambda state: state.update(sent=False))
+            return
+        if sent:
+            return
+        if not self._login_alert_received:
+            lookup = getattr(self.astrbot_context, "get_platform_inst", None)
+            platform = lookup(platform_id) if callable(lookup) else None
+            meta = platform.meta() if platform is not None else None
+            call_action = getattr(getattr(platform, "bot", None), "call_action", None)
+            if (
+                meta is None or meta.id != platform_id or meta.name != "aiocqhttp"
+                or not callable(call_action)
+            ):
+                self.logger.warning("Bilibili login alert pending: private QQ platform unavailable")
+                return
+            # Context.send_message only acknowledges platform selection. Keep the OneBot receipt.
+            text = "B站登录已失效，请在本私聊发送 /B站登录 重新扫码。"
+            receipt = await call_action(
+                "send_private_msg", user_id=user_id,
+                message=[{"type": "text", "data": {"text": text}}],
+            )
+            message_id = receipt.get("message_id") if isinstance(receipt, dict) else None
+            if type(message_id) not in {int, str} or message_id in {0, "", "0"}:
+                self.logger.warning("Bilibili login alert pending: delivery not confirmed")
+                return
+            # If the disk write fails, retry saving the receipt before sending again.
+            self._login_alert_received = True
+        await self._login_alert_state.mutate(lambda state: state.update(sent=True))
+        self.logger.info("Bilibili login expiry alert confirmed")
+
     # ------------------------------------------------------------------
     # download task helpers
     # ------------------------------------------------------------------
@@ -224,6 +301,11 @@ class BiliVideoServices:
     async def shutdown(self) -> None:
         from .tools.registry import cancel_search_tasks
 
+        if self._login_alert_task is not None:
+            self._login_alert_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._login_alert_task
+        self._login_alert_state.close()
         search_tasks = cancel_search_tasks(self)
         if search_tasks:
             await asyncio.gather(*search_tasks, return_exceptions=True)

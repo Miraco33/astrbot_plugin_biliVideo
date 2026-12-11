@@ -30,6 +30,9 @@ from ..parsing.url_extractor import detect_platform
 
 logger = get_logger("BiliVideo/Download")
 
+# Bilibili CDNs require a bounded Range header on audio requests.
+_BILIBILI_HTTP_CHUNK_BYTES = 8 * 1024 * 1024
+
 
 @lru_cache(maxsize=1)
 def _ffmpeg_location() -> str | None:
@@ -80,7 +83,11 @@ class _QuietYtDlpLogger:
         pass
 
     def error(self, message: str) -> None:
-        logger.warning("yt-dlp stage failed; raw diagnostic omitted")
+        status = re.search(r"\bHTTP(?: Error)?\s+([45]\d\d)\b", message, re.IGNORECASE)
+        if status:
+            logger.warning(f"yt-dlp stage failed with HTTP {status.group(1)}")
+        else:
+            logger.warning("yt-dlp stage failed; raw diagnostic omitted")
 
 
 def _audio_selector(quality: str):
@@ -237,6 +244,8 @@ class YtDlpDownloader:
             "progress_hooks": [check],
             "postprocessor_hooks": [check],
         }
+        if detect_platform(video_url) == "bilibili":
+            opts["http_chunk_size"] = _BILIBILI_HTTP_CHUNK_BYTES
         cookiefile = self._cookiefile_for(video_url)
         if cookiefile:
             opts["cookiefile"] = cookiefile

@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from bilivideo.access.keyed_lock import KeyedLocks
+from bilivideo.api.endpoints import LatestDynamic
 from bilivideo.core.exceptions import DownloadError, NetworkError
 from bilivideo.core.types import LatestVideo, VideoInfo
+from bilivideo.handlers import dynamic_push
 from bilivideo.handlers import scheduled_push as push
 from bilivideo.handlers import subscription as commands
-from bilivideo.handlers.dynamic_push import DynamicCheckResult
 from bilivideo.messaging import forward
 from bilivideo.messaging.builders import format_video_info_block
 from bilivideo.subscription.delivery import MAX_ATTEMPTS
@@ -61,11 +63,14 @@ async def job_of(services):
 async def test_private_summary_pages_resume_without_resending_details_or_other_target(
     services, tmp_path, monkeypatch,
 ):
-    sub = await seed(services)
+    await seed(services)
     private = "onebot:FriendMessage:synthetic-user"
     group = "onebot:GroupMessage:synthetic-group"
     for target in (private, group):
         await services.subscription_manager.add_push_target(target)
+    await services.subscription_manager.discover_video(
+        ORIGIN, MID, VIDEO, [private, group], auto_summary=True,
+    )
     config = services.config
     config.paginate_private_video_summary = True
     config.enable_forward_message = True
@@ -102,15 +107,15 @@ async def test_private_summary_pages_resume_without_resending_details_or_other_t
         return True
 
     services.astrbot_context.send_message.side_effect = send
-    assert await push.push_callback(services, ORIGIN, sub) == 0
-    stored = await job_of(services)
+    stored = await push.retry_video_delivery(services, ORIGIN, MID, VIDEO.bvid)
+    assert stored.status == "retry"
     assert stored.summary_delivered == [group]
     assert stored.summary_private_sent_parts == {private: 2}
     pages = stored.summary_private_pages
     assert stored.markdown == markdown
-    assert len(pages) > 2
-    assert all(len(page) <= 2 and sum(len(text.encode("utf-8")) for text in page) <= 1400 for page in pages)
-    assert all(len(text.encode("utf-8")) <= 700 for page in pages for text in page)
+    assert len(pages) == 2
+    assert all(sum(len(text.encode("utf-8")) for text in page) <= 7400 for page in pages)
+    assert all(len(text.encode("utf-8")) <= 1800 for page in pages for text in page)
     assert "".join(page[0].split("\n\n", 1)[1] + "".join(page[1:]) for page in pages) == (
         f"📝 AI 视频总结\n\n{markdown.removeprefix('## ')}"
     )
@@ -126,9 +131,9 @@ async def test_private_summary_pages_resume_without_resending_details_or_other_t
     config.private_summary_bot_uin = "654321"
     calls.clear()
     fail_second = False
-    assert await push.push_callback(services, ORIGIN, sub, force=True) == 1
-    assert await push.push_callback(services, ORIGIN, sub, force=True) == 0
-    stored = await job_of(services)
+    stored = await push.retry_video_delivery(services, ORIGIN, MID, VIDEO.bvid)
+    assert stored.status == "completed"
+    assert await push.retry_video_delivery(services, ORIGIN, MID, VIDEO.bvid) == stored
     assert stored.summary_delivered == [group, private]
     assert stored.summary_private_sent_parts == {private: len(pages) + 1}
     assert [part[0]["nodes"][0]["content"][0] for target, part in calls if target == private] == [
@@ -396,19 +401,66 @@ async def test_legacy_exhausted_summary_allows_fresh_basic_delivery(services, tm
 
 
 @pytest.mark.asyncio
-async def test_manual_command_uses_shared_retry_path(services, monkeypatch):
-    sub = await seed(services)
-    services.orchestrator.generate.side_effect = DownloadError("synthetic")
-    await push.push_callback(services, ORIGIN, sub)
-    services.orchestrator.generate.side_effect = None
-    monkeypatch.setattr(commands.asyncio, "sleep", AsyncMock())
-    monkeypatch.setattr(commands, "check_dynamics", AsyncMock(return_value=DynamicCheckResult()))
-    event = SimpleNamespace(unified_msg_origin=ORIGIN, plain_result=lambda value: value)
-    replies = [
-        reply async for reply in commands.handle_check_updates.__wrapped__(services, event)
-    ]
-    assert "本次确认完成投递 1 个" in replies[-1]
-    assert (await job_of(services)).status == "completed"
+async def test_manual_video_retry_leaves_other_jobs_and_discovery_cursors_alone(
+    services, tmp_path, monkeypatch,
+):
+    await seed(services)
+    manager = services.subscription_manager
+    older = LatestVideo(bvid="BV1OlderTest", title="Synthetic older video")
+    for latest in (older, VIDEO):
+        await manager.discover_video(ORIGIN, MID, latest, [ORIGIN], auto_summary=True)
+        job = await manager.get_delivery_job(ORIGIN, MID, latest.bvid)
+        job.record_basic_delivery(ORIGIN)
+        job.summary_status = "failed"
+        job.summary_attempts = MAX_ATTEMPTS
+        job.summary_error_kind = "DownloadError"
+        assert await manager.save_delivery_job(ORIGIN, MID, job)
+    old_job = await manager.get_delivery_job(ORIGIN, MID, older.bvid)
+
+    post = LatestDynamic(
+        dynamic_id="queued", text="Synthetic dynamic", url="https://example.test/post",
+        pubdate=int(time.time()) + 1, kind="DYNAMIC_TYPE_WORD",
+    )
+    await manager.discover_dynamics(ORIGIN, MID, [post], [ORIGIN])
+    dynamic_jobs = await manager.get_dynamic_jobs(ORIGIN, MID)
+    cursor = await manager.get_subscription(ORIGIN, MID)
+    def stored_subscription():
+        data = json.loads((tmp_path / "subscriptions.json").read_text(encoding="utf-8"))
+        return data["subscriptions"][ORIGIN]["up_list"][0]
+
+    before = stored_subscription()
+    assert len(dynamic_jobs) == 1
+    find_dynamics = AsyncMock()
+    monkeypatch.setattr(dynamic_push, "get_latest_dynamics", find_dynamics)
+
+    async def command(text):
+        event = SimpleNamespace(
+            unified_msg_origin=ORIGIN, message_str=text, plain_result=lambda value: value,
+        )
+        return [reply async for reply in commands.handle_check_updates.__wrapped__(services, event)][-1]
+
+    send = services.astrbot_context.send_message
+    assert "自动重试耗尽 2 个" in await command("/检查更新")
+    assert "动态待投递 1 个" in await command("/检查更新")
+    assert "未找到" in await command("/重试视频 BV1NotQueued")
+    assert "完整 BV 号" in await command(f"/检查更新 {VIDEO.bvid} extra")
+    assert await manager.get_subscription(ORIGIN, MID) == cursor
+    send.assert_not_awaited()
+
+    assert "已完成" in await command(f"/重试视频 {VIDEO.bvid}")
+    assert "已完成" in await command(f"/检查更新 {VIDEO.bvid}")
+    send.assert_awaited_once()
+    assert "AI 视频总结" in send.await_args.args[1]["chain"][0]
+    services.orchestrator.generate.assert_awaited_once_with(f"https://www.bilibili.com/video/{VIDEO.bvid}")
+    push.get_latest_videos.assert_not_awaited()
+    find_dynamics.assert_not_awaited()
+    assert await manager.get_delivery_job(ORIGIN, MID, older.bvid) == old_job
+    assert await manager.get_dynamic_jobs(ORIGIN, MID) == dynamic_jobs
+    latest = await manager.get_subscription(ORIGIN, MID)
+    assert latest.last_seen_bvid == cursor.last_seen_bvid
+    assert stored_subscription()["last_dynamic_at"] == before["last_dynamic_at"]
+    assert stored_subscription()["last_dynamic_ids"] == before["last_dynamic_ids"]
+    assert latest.last_bvid == VIDEO.bvid
 
 
 @pytest.mark.asyncio

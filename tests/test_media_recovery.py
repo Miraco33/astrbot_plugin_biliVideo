@@ -84,9 +84,33 @@ def test_download_refreshes_source_once_and_continues_partial(tmp_path, monkeypa
     assert instances[0].opts["continuedl"] is True
     assert instances[0].opts["retries"] == 2
     assert instances[0].opts["fragment_retries"] == 2
+    assert "http_chunk_size" not in instances[0].opts
     assert Path(result.file_path).read_bytes() == b"complete"
     TranscriptPipeline.cleanup_audio(result)
     assert not Path(result.file_path).parent.exists()
+
+
+def test_bilibili_audio_uses_bounded_http_ranges(tmp_path, monkeypatch):
+    class FakeDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=True):
+            assert 0 < self.opts["http_chunk_size"] < 60 * 1024 * 1024
+            root = Path(self.opts["outtmpl"]).parent
+            (root / "sample.mp3").write_bytes(b"complete")
+            return {"id": "sample"}
+
+    monkeypatch.setattr(module.yt_dlp, "YoutubeDL", FakeDL)
+    monkeypatch.setattr(module, "_ffmpeg_location", lambda: None)
+    result = YtDlpDownloader(tmp_path).download_audio("https://www.bilibili.com/video/BV1xx411c7mD")
+    assert Path(result.file_path).read_bytes() == b"complete"
 
 
 def test_download_412_is_not_retried_and_never_exposes_raw_error(tmp_path, monkeypatch):

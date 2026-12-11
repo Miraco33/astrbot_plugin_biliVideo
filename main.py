@@ -43,6 +43,7 @@ class BiliVideoPlugin(Star):
             data_dir=data_dir,
             astrbot_context=context,
         )
+        self._services.start_login_alert()
 
         # Seed push targets from config (idempotent). Held as attribute so
         # ruff's "dangling task" check is satisfied and the task isn't
@@ -165,8 +166,9 @@ class BiliVideoPlugin(Star):
         async for resp in handlers.handle_list_subscriptions(self._services, event):
             yield resp
 
-    @filter.command("检查更新", alias={"check", "手动检查"})
+    @filter.command("检查更新", alias={"check", "手动检查", "重试视频"})
     async def cmd_check_updates(self, event: AstrMessageEvent) -> AsyncIterator[object]:
+        event.should_call_llm(True)
         async for resp in handlers.handle_check_updates(self._services, event):
             yield resp
 

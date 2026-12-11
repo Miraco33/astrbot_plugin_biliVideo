@@ -253,35 +253,12 @@ async def test_manual_and_scheduled_dynamic_checks_share_receipts(services):
 
 
 @pytest.mark.asyncio
-async def test_manual_dynamic_notification_completes_while_video_worker_waits(services, monkeypatch):
-    await subscribe(services)
-    await services.subscription_manager.add_subscription(ORIGIN, "mock-second-uploader", "第二个 UP 主")
-    push.get_latest_dynamics.side_effect = [[dynamic(100)], [dynamic(200)]]
-    delivered = asyncio.Event()
-    release_video = asyncio.Event()
-
-    async def wait_for_video(*_args, **_kwargs):
-        await release_video.wait()
-        return 0
-
-    async def send_message(_target, message):
-        if message["chain"][0].endswith(dynamic(200).url):
-            delivered.set()
-        return True
-
-    services.astrbot_context.send_message.side_effect = send_message
-    monkeypatch.setattr(commands, "push_callback", wait_for_video)
-    monkeypatch.setattr(commands.asyncio, "sleep", AsyncMock())
+async def test_manual_queue_status_does_not_deliver_due_dynamic(services):
+    sub = await subscribe(services)
+    await services.subscription_manager.discover_dynamics(ORIGIN, MID, [dynamic()], [ORIGIN])
     event = SimpleNamespace(unified_msg_origin=ORIGIN, plain_result=lambda value: value)
-
-    async def check():
-        return [reply async for reply in commands.handle_check_updates.__wrapped__(services, event)]
-
-    task = asyncio.create_task(check())
-    try:
-        await asyncio.wait_for(delivered.wait(), timeout=2)
-        assert not task.done()
-    finally:
-        release_video.set()
-        replies = await asyncio.wait_for(task, timeout=2)
-    assert "视频 0 个，动态 2 个" in replies[-1]
+    replies = [reply async for reply in commands.handle_check_updates.__wrapped__(services, event)]
+    assert "动态待投递 1 个" in replies[-1]
+    push.get_latest_dynamics.assert_not_awaited()
+    services.astrbot_context.send_message.assert_not_awaited()
+    assert await push.dynamic_push_callback(services, ORIGIN, sub) == 1

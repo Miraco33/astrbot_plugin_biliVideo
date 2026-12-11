@@ -122,17 +122,22 @@ def test_private_summary_breaks_oversized_paragraph_at_natural_boundaries() -> N
     assert len(indivisible.encode("utf-8")) > 1800
 
 
-def test_private_summary_above_limit_uses_bounded_cards_without_losing_bytes() -> None:
+def test_private_summary_above_limit_uses_two_cards_without_losing_bytes() -> None:
     paragraph = "自然段🙂，保留资料和顺序。\n\n"
-    markdown = paragraph * 250
+    markdown = paragraph * (8239 // len(paragraph.encode("utf-8")))
+    markdown += "x" * (8239 - len(markdown.encode("utf-8")))
     pages = forward.plan_private_summary_pages(markdown)
-    assert len(pages) > 1
+    assert len(pages) == 2
+    body = []
     for index, page in enumerate(pages, 1):
-        assert page[0].startswith(f"第 {index} 部分\n\n")
-        assert len(page) <= 2
-        assert all(len(node.encode("utf-8")) <= 700 for node in page)
-    text = "".join(page[0].split("\n\n", 1)[1] + "".join(page[1:]) for page in pages)
-    assert text == f"📝 AI 视频总结\n\n{markdown}"
+        label = f"第 {index} 部分\n\n"
+        joined = "".join(page)
+        assert joined.startswith(label)
+        assert len(joined.encode("utf-8")) <= 7400
+        assert all(len(node.encode("utf-8")) <= 1800 for node in page)
+        body.append(joined.removeprefix(label))
+    assert body[0].endswith("\n\n")
+    assert "".join(body) == f"📝 AI 视频总结\n\n{markdown}"
 
 
 def test_private_summary_keeps_indivisible_sentence_on_dedicated_card() -> None:

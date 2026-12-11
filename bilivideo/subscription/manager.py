@@ -191,6 +191,11 @@ class SubscriptionManager:
         jobs = data.get("delivery_jobs", {}).get(origin, {}).get(mid, {})
         return [DeliveryJob.from_mapping(raw) for raw in jobs.values()]
 
+    async def get_delivery_job(self, origin: str, mid: str, bvid: str) -> DeliveryJob | None:
+        data = await self._store.read()
+        job = data.get("delivery_jobs", {}).get(origin, {}).get(mid, {}).get(bvid)
+        return DeliveryJob.from_mapping(job) if job is not None else None
+
     async def save_delivery_job(self, origin: str, mid: str, job: DeliveryJob) -> bool:
         saved = False
 
