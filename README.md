@@ -265,6 +265,8 @@ AI 先调用 `bilibili_search_list` 搜索，再调用 `bilibili_search_download
 
 下载与转写阶段预算仍受 `processing_timeout` 的单次总结总超时约束。
 
+专业模式按话题在原片中出现的顺序分章。提示词要求标题点明具体发现，正文用短句补充依据、比较基准和适用条件。投资复盘会区分实际操作、个人判断和假设。开启 `enable_summary` 时，末尾用一两句话归纳主旨，目标为 100 字以内。篇幅由模型控制，长文仍可分卡，字幕误识别也可能影响人名或数字。
+
 启用 `enable_link` 且使用 AstrBot 内置 Provider 时,插件会在模型声明支持工具调用后要求其提交结构化章节和整数秒时间戳,并校验时间范围与章节顺序。模型或 Provider 不支持工具调用、或结构化结果校验失败时,会自动回退到原有 Markdown 提示词。`openai_compatible` 自建 Provider 始终沿用原有 Markdown 路径,不会收到工具参数。
 
 完整配置请见 [_conf_schema.json](https://github.com/Miraco33/astrbot_plugin_biliVideo/blob/main/_conf_schema.json)。
