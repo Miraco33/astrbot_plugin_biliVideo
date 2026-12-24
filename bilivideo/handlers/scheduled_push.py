@@ -8,12 +8,13 @@ import time
 from dataclasses import asdict
 from typing import Any
 
-from ..api.endpoints import get_latest_videos
+from ..api.endpoints import get_latest_videos, get_video_info
 from ..core.exceptions import BiliVideoError
 from ..core.types import LatestVideo, VideoInfo
 from ..messaging.builders import format_video_info_block
 from ..messaging.forward import (
     build_private_summary_parts,
+    build_private_video_details,
     build_video_forward_nodes,
     plan_private_summary_pages,
     private_summary_plain_text,
@@ -135,6 +136,34 @@ async def _push_if_new(
     return completed
 
 
+def _private_targets(services: BiliVideoServices, targets: list[str]) -> set[str]:
+    config = services.config
+    if not (
+        getattr(config, "paginate_private_video_summary", False)
+        and config.enable_forward_message
+        and not config.output_image
+    ):
+        return set()
+    return {
+        target for target in targets
+        if target.partition(":")[2].startswith("FriendMessage:") and _is_onebot_target(services, target)
+    }
+
+
+async def _private_notice(
+    services: BiliVideoServices, latest: LatestVideo, basic: list[Any],
+) -> list[Any]:
+    try:
+        info = await get_video_info(services.http_client, latest.bvid)
+        if info.bvid != latest.bvid or not info.title:
+            raise ValueError("invalid video details")
+        details = f"📺 {info.title}\n\n{format_video_info_block(info)}"
+        return build_private_video_details(details, info.normalized_pic or latest.pic)
+    except Exception as exc:
+        services.logger.warning(f"subscription video details unavailable: {type(exc).__name__}")
+        return basic
+
+
 async def _push_basic(
     services: BiliVideoServices, origin: str, sub: Subscription, job: DeliveryJob, *, force: bool
 ) -> int:
@@ -145,8 +174,14 @@ async def _push_basic(
     job.begin_attempt(time.time(), force=force)
     if not await _save_progress(services, origin, sub, job):
         return 0
-    chain = _build_basic_chain(sub, LatestVideo(**job.video))
-    if not await _deliver(services, origin, sub, job, chain, summary=False):
+    latest = LatestVideo(**job.video)
+    chain = _build_basic_chain(sub, latest)
+    private = _private_targets(services, job.basic_targets) if job.auto_summary else set()
+    notices = {}
+    if private:
+        notice = await _private_notice(services, latest, chain)
+        notices = dict.fromkeys(private, notice)
+    if not await _deliver(services, origin, sub, job, chain, summary=False, private_notices=notices):
         return 0
     if job.basic_targets:
         await _notify_failure(services, origin, sub, job, summary=False)
@@ -194,17 +229,8 @@ async def _push_summary(
             target for target in job.summary_targets if target in job.summary_private_sent_parts
         }
         config = services.config
-        if (
-            getattr(config, "paginate_private_video_summary", False)
-            and config.enable_forward_message
-            and not config.output_image
-            and job.video_info
-        ):
-            paged_targets.update(
-                target for target in job.summary_targets
-                if target.partition(":")[2].startswith("FriendMessage:")
-                and _is_onebot_target(services, target)
-            )
+        if job.video_info:
+            paged_targets.update(_private_targets(services, job.summary_targets))
         if paged_targets:
             if not job.summary_private_pages:
                 info = VideoInfo(**job.video_info)
@@ -254,6 +280,7 @@ async def _deliver(
     *,
     summary: bool,
     summary_parts: list[list[Any]] | None = None,
+    private_notices: dict[str, list[Any]] | None = None,
 ) -> bool:
     targets = job.summary_targets if summary else job.basic_targets
     stage = "summary" if summary else "basic video"
@@ -266,7 +293,8 @@ async def _deliver(
             if not await _deliver_summary_parts(services, origin, sub, job, target, parts=summary_parts):
                 return False
             continue
-        error = await _send_message(services, target, chain, stage)
+        notice = private_notices.get(target) if private_notices else None
+        error = await _send_message(services, target, notice or chain, stage)
         if error:
             if summary:
                 job.summary_error_kind = error
@@ -277,6 +305,9 @@ async def _deliver(
             job.summary_delivered.append(target)
         else:
             job.record_basic_delivery(target)
+            if notice is not None:
+                # Part zero is the video notice. Persist both receipts in one write.
+                job.summary_private_sent_parts[target] = 1
         # Persist each receipt before the next send or expensive summary work.
         if not await _save_progress(services, origin, sub, job):
             return False

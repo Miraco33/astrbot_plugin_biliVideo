@@ -162,12 +162,16 @@ def plan_private_summary_pages(markdown: str) -> list[list[str]]:
     return pages
 
 
+def build_private_video_details(details: str, cover: str) -> list[Any]:
+    chain = [Image.fromURL(cover)] if cover else []
+    chain.append(Plain(details))
+    return chain
+
+
 def build_private_summary_parts(
     pages: list[list[str]], details: str, cover: str, *, bot_name: str, bot_uin: str,
 ) -> list[list[Any]]:
-    details_chain = [Image.fromURL(cover)] if cover else []
-    details_chain.append(Plain(details))
-    parts = [details_chain]
+    parts = [build_private_video_details(details, cover)]
     parts.extend(
         [Nodes(nodes=[_header_node(text, bot_name=bot_name, bot_uin=bot_uin) for text in page])]
         for page in pages
