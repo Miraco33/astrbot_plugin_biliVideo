@@ -4,6 +4,12 @@ All notable changes to this plugin are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## v2.3.5 (2026-12-26) — 私聊订阅通知与视频章节
+
+- 私聊订阅先发一条视频通知，再按设置发送总结卡片。重试会沿用已确认的通知和分页进度。
+- 视频章节按转写中的讨论主题组织，总结保留支撑结论的关键内容，并标明材料未能确认的部分。
+- 沿用现有配置和订阅记录，无需迁移。回退前保留当前订阅进度，避免重复投递。
+
 ## v2.3.4 (2026-11-27) — 动态配图合并转发
 
 - QQ OneBot 的图文动态使用一条合并转发，按原顺序带上配图，末尾保留北京时间、正文和原链接。图片准备失败后继续使用现有投递重试。

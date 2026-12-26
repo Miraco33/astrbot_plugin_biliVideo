@@ -9,7 +9,7 @@ from typing import Any
 from .prompts import get_summary_style_profile
 
 SUMMARY_TOOL_NAME = "submit_video_summary"
-SUMMARY_FORMAT_VERSION = "structured-v2"
+SUMMARY_FORMAT_VERSION = "structured-v3"
 MAX_STRUCTURED_CHAPTERS = 64
 
 _ESCAPED_MARKDOWN_NEWLINE_RE = re.compile(
@@ -52,7 +52,7 @@ def summary_tool_parameters(
     properties: dict[str, Any] = {
         "title": {
             "type": "string",
-            "description": "视频标题和作者，不要包含 Markdown 标题符号。",
+            "description": "视频标题，作者明确时附上作者名，不要包含 Markdown 标题符号。",
         },
         "chapters": {
             "type": "array",
@@ -67,12 +67,12 @@ def summary_tool_parameters(
                 "properties": {
                     "title": {
                         "type": "string",
-                        "description": "章节标题，不要包含 ## 前缀。",
+                        "description": "简短说明本段的具体发现，不加 ## 前缀或时间戳。",
                     },
                     "timestamp_seconds": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "章节开始时间，必须复制转录片段中的整数秒。",
+                        "description": "找到本章开始讨论该对象的第一句，复制对应转录片段的整数秒，不要估算。",
                     },
                     "body_markdown": {
                         "type": "string",
@@ -91,7 +91,7 @@ def summary_tool_parameters(
     if include_ai_summary:
         properties["ai_summary"] = {
             "type": "string",
-            "description": "对整个视频的专业中文总结，不要包含标题。",
+            "description": "用 1-2 句写出核心判断和依据或限制，100 字内，不加标题，不逐章复述。",
         }
         required.append("ai_summary")
 

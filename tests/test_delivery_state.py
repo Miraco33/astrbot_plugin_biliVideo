@@ -85,6 +85,7 @@ async def test_private_summary_pages_resume_without_resending_details_or_other_t
         bvid=VIDEO.bvid, title=VIDEO.title, pic="https://example.test/cover.jpg",
         desc="Synthetic video description", owner_name="Synthetic uploader", view=1729, like=83,
     )
+    monkeypatch.setattr(push, "get_video_info", AsyncMock(return_value=info))
     markdown = "## 开头\n\n" + "原始内容🙂\n\n" * 500 + "结尾"
     services.orchestrator.generate.return_value = SimpleNamespace(markdown=markdown, video_info=info)
     monkeypatch.setattr(forward, "Plain", lambda text: text)
@@ -121,7 +122,11 @@ async def test_private_summary_pages_resume_without_resending_details_or_other_t
     )
     details = f"📺 {info.title}\n\n{format_video_info_block(info)}"
     assert stored.summary_private_details == details
-    assert (private, [("image", info.normalized_pic), details]) in calls
+    private_parts = [part for target, part in calls if target == private]
+    assert private_parts[0] == [("image", info.normalized_pic), details]
+    assert private_parts[1][0]["nodes"][0]["content"] == [pages[0][0]]
+    group_parts = [part for target, part in calls if target == group]
+    assert "发布了新视频" in group_parts[0][0]
     assert (group, ["legacy-summary"]) in calls
     text_only, *_ = forward.build_private_summary_parts(pages, details, "", bot_name="", bot_uin="")
     assert text_only == [details]
@@ -141,6 +146,61 @@ async def test_private_summary_pages_resume_without_resending_details_or_other_t
     ]
     assert all(node["uin"] == "123456" for _, part in calls for node in part[0]["nodes"])
     services.orchestrator.generate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["none", "details", "generation", "delivery"])
+async def test_private_subscription_sends_one_notice_before_summary(services, monkeypatch, failure):
+    sub = await seed(services)
+    private = "onebot:FriendMessage:synthetic-user"
+    await services.subscription_manager.add_push_target(private)
+    services.config = SimpleNamespace(
+        auto_push_summary=True, paginate_private_video_summary=True,
+        enable_forward_message=True, output_image=False, forward_bot_name="Bot", forward_bot_uin="0",
+    )
+    monkeypatch.setattr(push, "_is_onebot_target", lambda *_: True)
+    monkeypatch.setattr(forward, "Plain", lambda text: text)
+    monkeypatch.setattr(forward, "Node", lambda **kwargs: kwargs)
+    monkeypatch.setattr(forward, "Nodes", lambda **kwargs: kwargs)
+    monkeypatch.setattr(forward, "Image", SimpleNamespace(fromURL=lambda url: ("image", url)))
+    info = VideoInfo(bvid=VIDEO.bvid, title=VIDEO.title, pic="//example.test/cover.jpg", view=2048)
+    error = NetworkError("offline") if failure == "details" else None
+    lookup = AsyncMock(return_value=info, side_effect=error)
+    monkeypatch.setattr(push, "get_video_info", lookup)
+    notice = (
+        push._build_basic_chain(sub, VIDEO) if failure == "details"
+        else [("image", info.normalized_pic), f"📺 {info.title}\n\n{format_video_info_block(info)}"]
+    )
+    sent = services.astrbot_context.send_message
+
+    async def generate(_url):
+        job = await job_of(services)
+        assert job.delivered == [private]
+        assert job.summary_private_sent_parts == {private: 1}
+        assert sent.await_args_list[0].args == (private, {"chain": notice})
+        if failure == "generation" and job.summary_attempts == 1:
+            raise DownloadError("offline")
+        return SimpleNamespace(markdown="My summary", video_info=info)
+
+    services.orchestrator.generate.side_effect = generate
+    if failure == "delivery":
+        sent.side_effect = [False, True, True, True]
+    await push.push_callback(services, ORIGIN, sub)
+    if failure in {"generation", "delivery"}:
+        job = await job_of(services)
+        assert job.status == "retry"
+        if failure == "delivery":
+            assert not job.delivered and not job.summary_private_sent_parts
+            services.orchestrator.generate.assert_not_awaited()
+        await push.retry_video_delivery(services, ORIGIN, MID, VIDEO.bvid)
+    job = await job_of(services)
+    assert job.status == "completed"
+    assert job.summary_private_sent_parts == {private: 2}
+    assert job.summary_delivered == [private]
+    messages = [call.args[1]["chain"] for call in sent.await_args_list]
+    assert len(messages) == {"generation": 3, "delivery": 4}.get(failure, 2)
+    assert messages.count(notice) == (2 if failure == "delivery" else 1)
+    assert "My summary" in messages[-1][0]["nodes"][0]["content"][0]
 
 
 def sent_messages(services):

@@ -219,6 +219,23 @@ def test_prompt_uses_non_conflicting_style_constraints(style: str, required_text
     assert "按模式取舍" in prompt
 
 
+@pytest.mark.parametrize("structured", [True, False])
+@pytest.mark.parametrize("closing", [True, False])
+def test_professional_prompt_keeps_timeline_and_limits_repetition(structured, closing):
+    prompt = build_prompt(
+        title="样例", segments=(TranscriptSegment(start=87.6, end=91, text="第一处依据"),),
+        style="professional", enable_link=True, enable_summary=closing, structured_output=structured,
+    )
+    segment = "01:27 | 87s - 第一处依据" if structured else "01:27 - 第一处依据"
+    assert segment in prompt
+    assert "话题实际开始" in prompt
+    assert "比较基准" in prompt and "估算与实绩" in prompt
+    assert "禁止猜测" in prompt and "判断归属" in prompt
+    assert ("100 字内" in prompt) is closing
+    assert ("`ai_summary`" in prompt) is (closing and structured)
+    assert ("`## AI 总结`" in prompt) is (closing and not structured)
+
+
 def test_structured_prompt_uses_integer_seconds_without_markdown_conflict() -> None:
     segments = (TranscriptSegment(start=5, end=10, text="内容"),)
 
