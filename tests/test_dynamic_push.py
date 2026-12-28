@@ -57,7 +57,7 @@ def services(tmp_path, monkeypatch):
     monkeypatch.setattr(push, "Plain", lambda value: value)
     monkeypatch.setattr(push, "Image", SimpleNamespace(fromBytes=lambda png: png))
     monkeypatch.setattr(push, "render_card", AsyncMock(return_value=b"card"))
-    monkeypatch.setattr(push, "MessageChain", lambda **kwargs: Chain(**kwargs))
+    monkeypatch.setattr(push, "MessageChain", Chain)
     monkeypatch.setattr(push, "get_latest_dynamics", AsyncMock(return_value=[dynamic()]))
     return SimpleNamespace(
         subscription_manager=SubscriptionManager(str(tmp_path)),

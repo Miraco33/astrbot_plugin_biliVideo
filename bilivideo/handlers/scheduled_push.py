@@ -22,6 +22,7 @@ from ..messaging.forward import (
 from ..services import BiliVideoServices
 from ..subscription.delivery import MAX_ATTEMPTS, DeliveryJob
 from ..subscription.manager import Subscription
+from ..transcription.bcut_provider import BCutStageError
 from ._render_helper import render_note_components
 from .dynamic_push import _is_onebot_target
 
@@ -211,7 +212,15 @@ async def _push_summary(
         except Exception as exc:
             job.summary_status = "failed"
             job.summary_error_kind = type(exc).__name__
-            services.logger.warning(f"subscription summary generation failed: {type(exc).__name__}")
+            detail = job.summary_error_kind
+            if isinstance(exc, BCutStageError):
+                # Only internal labels and validated codes, never the response or exception text.
+                detail += f" stage={exc.stage} category={exc.category}"
+                if exc.http_status is not None:
+                    detail += f" http_status={exc.http_status}"
+                if exc.api_code is not None:
+                    detail += f" api_code={exc.api_code}"
+            services.logger.warning(f"subscription summary generation failed: {detail}")
             if await _save_progress(services, origin, sub, job):
                 await _notify_failure(services, origin, sub, job, summary=True)
             return int(job.status == "completed")

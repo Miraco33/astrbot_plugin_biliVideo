@@ -21,6 +21,7 @@ from bilivideo.messaging import forward
 from bilivideo.messaging.builders import format_video_info_block
 from bilivideo.subscription.delivery import MAX_ATTEMPTS
 from bilivideo.subscription.manager import SubscriptionManager
+from bilivideo.transcription.bcut_provider import BCutStageError
 
 ORIGIN = "mock-origin"
 MID = "mock-uploader"
@@ -338,6 +339,34 @@ async def test_partial_summary_send_retries_only_unconfirmed_target_after_reload
     assert services.orchestrator.generate.await_count == 1
     assert [target for target, _ in sent_messages(services)] == ["mock-target-b"]
     assert "的 AI 视频总结" in sent_messages(services)[0][1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            BCutStageError("query_result", "precondition_failed", http_status=412),
+            "BCutStageError stage=query_result category=precondition_failed http_status=412",
+        ),
+        (
+            BCutStageError("create_task", "api_error", api_code=-509),
+            "BCutStageError stage=create_task category=api_error api_code=-509",
+        ),
+        (
+            BCutStageError("query_result", "task_failed"),
+            "BCutStageError stage=query_result category=task_failed",
+        ),
+        (DownloadError("private detail"), "DownloadError"),
+    ],
+)
+async def test_summary_failure_logs_only_safe_fields(services, error, expected):
+    sub = await seed(services)
+    error.args = ("private detail",)
+    services.orchestrator.generate.side_effect = error
+    await push.push_callback(services, ORIGIN, sub)
+    services.logger.warning.assert_any_call(f"subscription summary generation failed: {expected}")
+    assert (await job_of(services)).summary_error_kind == type(error).__name__
 
 
 @pytest.mark.asyncio
