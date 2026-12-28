@@ -131,6 +131,20 @@ def _patch_get_video_info(monkeypatch, info: VideoInfo | None) -> None:
 
 
 @pytest.mark.asyncio
+async def test_supplied_subtitles_do_not_download_or_transcribe_again(monkeypatch):
+    info = VideoInfo(bvid="BV1xx411c7mD", title="测试视频")
+    _patch_get_video_info(monkeypatch, info)
+    output = _make_pipeline_output()
+    pipeline = _StubPipeline(output, raise_exc=AssertionError("duplicate download"))
+    llm = _StubLLM()
+    orch = SummaryOrchestrator(
+        config=PluginConfig(), llm=llm, pipeline=pipeline, http_client=_StubHTTP()
+    )
+    note = await orch.generate("https://www.bilibili.com/video/BV1xx411c7mD", subtitles=output.transcript)
+    assert note.used_subtitle and note.markdown and len(llm.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_happy_path_with_subtitle(monkeypatch) -> None:
     config = PluginConfig.from_mapping({"enable_link": True, "max_note_length": 3000})
     info = VideoInfo(bvid="BV1xx411c7mD", title="测试视频", owner_name="UP")

@@ -23,7 +23,7 @@ from ..core.config import PluginConfig
 from ..core.constants import LLM_CHAT_TIMEOUT_SECONDS, SUMMARY_CACHE_MAX, SUMMARY_CACHE_TTL_SECONDS
 from ..core.exceptions import BiliVideoError
 from ..core.logging import get_logger
-from ..core.types import VideoInfo
+from ..core.types import TranscriptResult, VideoInfo
 from ..llm.prompts import build_prompt
 from ..llm.provider import LLMProvider, StructuredSummaryProvider
 from ..llm.structured_summary import (
@@ -33,7 +33,7 @@ from ..llm.structured_summary import (
     structured_summary_to_markdown,
 )
 from ..parsing.url_extractor import extract_bvid
-from ..transcription.pipeline import TranscriptPipeline
+from ..transcription.pipeline import PipelineOutput, TranscriptPipeline
 from .post_process import replace_timestamp_markers, smart_truncate
 
 logger = get_logger("BiliVideo/Summary")
@@ -68,22 +68,24 @@ class SummaryOrchestrator:
     async def clear_cache(self) -> None:
         await self._cache.clear()
 
-    async def generate(self, video_url: str) -> NoteResult:
+    async def generate(
+        self, video_url: str, *, subtitles: TranscriptResult | None = None
+    ) -> NoteResult:
         """Run the pipeline under the configured processing timeout."""
 
         timeout = self._config.processing_timeout
         if timeout and timeout > 0:
             try:
-                return await asyncio.wait_for(self._generate(video_url), timeout=timeout)
+                return await asyncio.wait_for(self._generate(video_url, subtitles), timeout=timeout)
             except asyncio.TimeoutError as exc:
                 logger.warning(f"summary generation timed out after {timeout}s: {video_url}")
                 raise BiliVideoError(
                     f"processing timeout after {timeout}s",
                     user_message="❌ 处理超时,请稍后重试或换一个视频",
                 ) from exc
-        return await self._generate(video_url)
+        return await self._generate(video_url, subtitles)
 
-    async def _generate(self, video_url: str) -> NoteResult:
+    async def _generate(self, video_url: str, subtitles: TranscriptResult | None) -> NoteResult:
         bvid = extract_bvid(video_url)
         cache_key = self._summary_cache_key(bvid) if bvid else None
         if cache_key:
@@ -99,12 +101,15 @@ class SummaryOrchestrator:
                 logger.warning(f"video info lookup failed for {bvid}: {exc}")
 
         try:
-            output = await self._pipeline.fetch(
-                video_url,
-                prefer_subtitle=self._config.prefer_subtitle,
-                quality=self._config.download_quality,
-                subtitle_langs=self._config.subtitle_langs,
-            )
+            if subtitles is not None:
+                output = PipelineOutput(subtitles, None)
+            else:
+                output = await self._pipeline.fetch(
+                    video_url,
+                    prefer_subtitle=self._config.prefer_subtitle,
+                    quality=self._config.download_quality,
+                    subtitle_langs=self._config.subtitle_langs,
+                )
         except BiliVideoError:
             raise
         except Exception as exc:

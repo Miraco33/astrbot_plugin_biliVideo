@@ -63,6 +63,33 @@ async def test_callback_error_does_not_stop_scheduler(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_recovery_runs_between_scans_and_is_cancelled_on_stop(tmp_path):
+    manager = SubscriptionManager(str(tmp_path))
+    await manager.add_subscription("origin", "up", "name")
+    seen = []
+    recovering = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def scan(origin, sub):
+        seen.append(sub.mid)
+
+    async def recover():
+        recovering.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    sched = CheckScheduler(
+        manager, scan, interval_seconds=3600, startup_delay=0, per_request_pause=0, recover=recover,
+    )
+    sched.start()
+    await asyncio.wait_for(recovering.wait(), timeout=2)
+    await sched.stop()
+    assert stopped.is_set() and seen == ["up"]
+
+
+@pytest.mark.asyncio
 async def test_stop_cleanly(tmp_path) -> None:
     mgr = SubscriptionManager(str(tmp_path))
 

@@ -61,7 +61,7 @@ class TranscriptPipeline:
     ) -> PipelineOutput:
         loop = asyncio.get_running_loop()
         if prefer_subtitle:
-            transcript = await self._fetch_subtitles(video_url, subtitle_langs)
+            transcript = await self.fetch_subtitles(video_url, subtitle_langs)
             if transcript and transcript.has_content:
                 logger.info(f"subtitle hit ({len(transcript.segments)} segments)")
                 return PipelineOutput(transcript=transcript, audio=None)
@@ -100,7 +100,7 @@ class TranscriptPipeline:
             # Preserve the legacy audio-first preference: subtitles may still
             # avoid ASR after metadata/audio have been obtained.
             if not prefer_subtitle:
-                transcript = await self._fetch_subtitles(video_url, subtitle_langs)
+                transcript = await self.fetch_subtitles(video_url, subtitle_langs)
                 if transcript and transcript.has_content:
                     return PipelineOutput(transcript=transcript, audio=audio)
             if audio.duration > self._max_duration * 60:
@@ -149,7 +149,7 @@ class TranscriptPipeline:
             if worker is not None:
                 worker.add_done_callback(lambda done: self._finish_asr(done, audio))
 
-    async def _fetch_subtitles(
+    async def fetch_subtitles(
         self, video_url: str, subtitle_langs: tuple[str, ...] | None
     ) -> TranscriptResult | None:
         loop = asyncio.get_running_loop()

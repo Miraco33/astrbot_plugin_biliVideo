@@ -30,6 +30,7 @@ class DeliveryJob:
     summary_attempts: int = 0
     summary_next_retry_at: float = 0
     summary_error_kind: str = ""
+    subtitle_check_at: float = 0
     summary_private_pages: list[list[str]] = field(default_factory=list)
     summary_private_details: str = ""
     summary_private_cover: str = ""
@@ -89,6 +90,7 @@ class DeliveryJob:
         self.attempts, self.next_retry_at = _next_attempt(self.attempts, now, force=force)
 
     def begin_summary_attempt(self, now: float, *, force: bool = False) -> None:
+        self.subtitle_check_at = 0
         self.summary_attempts, self.summary_next_retry_at = _next_attempt(
             self.summary_attempts, now, force=force
         )

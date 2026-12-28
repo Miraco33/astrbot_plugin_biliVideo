@@ -10,7 +10,7 @@ from typing import Any
 
 from ..api.endpoints import get_latest_videos, get_video_info
 from ..core.exceptions import BiliVideoError
-from ..core.types import LatestVideo, VideoInfo
+from ..core.types import LatestVideo, TranscriptResult, VideoInfo
 from ..messaging.builders import format_video_info_block
 from ..messaging.forward import (
     build_private_summary_parts,
@@ -189,8 +189,68 @@ async def _push_basic(
     return int(job.status == "completed")
 
 
+_SUBTITLE_CHECKS = (300, 900)
+_ASR_COOLDOWN = 1800
+
+
+async def recover_subtitles(services: BiliVideoServices) -> float | None:
+    """Called in the video scheduler's idle time. Never retry completed or withdrawn targets."""
+    manager = services.subscription_manager
+    pending = await manager.pending_subtitle_checks()
+    wake_at = None
+    for deadline, origin, mid, bvid in pending:
+        if deadline > time.time():
+            return min(deadline, wake_at) if wake_at is not None else deadline
+        try:
+            async with services.push_locks.acquire((origin, mid)):
+                next_at = await _check_subtitles(services, origin, mid, bvid)
+        except Exception as exc:
+            services.logger.warning(f"subtitle check failed: {type(exc).__name__}")
+            next_at = time.time() + 300
+        if next_at is not None:
+            wake_at = min(wake_at, next_at) if wake_at is not None else next_at
+    return wake_at
+
+
+async def _check_subtitles(
+    services: BiliVideoServices, origin: str, mid: str, bvid: str,
+) -> float | None:
+    manager = services.subscription_manager
+    sub = await manager.get_subscription(origin, mid)
+    job = await manager.get_delivery_job(origin, mid, bvid)
+    if not sub or not job or job.status != "retry" or not job.subtitle_check_at:
+        return None
+    now = time.time()
+    if job.subtitle_check_at > now:
+        return job.subtitle_check_at
+    if not await _refresh_targets(services, origin, sub, job) or not job.summary_targets:
+        return None
+    if job.summary_due(now):
+        await _push_summary(services, origin, sub, job, force=False)
+        return None
+
+    # Save the next wake-up before I/O. A reload must not repeat an in-flight probe.
+    started = job.summary_next_retry_at - _ASR_COOLDOWN
+    job.subtitle_check_at = next(
+        (started + offset for offset in _SUBTITLE_CHECKS if started + offset > now),
+        job.summary_next_retry_at,
+    )
+    if not await _save_progress(services, origin, sub, job):
+        return None
+    subtitles = await services.pipeline.fetch_subtitles(
+        f"https://www.bilibili.com/video/{bvid}", services.config.subtitle_langs
+    )
+    if not subtitles or not subtitles.has_content:
+        services.logger.info("platform subtitles not ready; keeping scheduled retry")
+        return job.subtitle_check_at
+    services.logger.info(f"late subtitles available ({len(subtitles.segments)} segments)")
+    await _push_summary(services, origin, sub, job, force=False, subtitles=subtitles)
+    return None
+
+
 async def _push_summary(
-    services: BiliVideoServices, origin: str, sub: Subscription, job: DeliveryJob, *, force: bool
+    services: BiliVideoServices, origin: str, sub: Subscription, job: DeliveryJob, *,
+    force: bool, subtitles: TranscriptResult | None = None,
 ) -> int:
     if not await _refresh_targets(services, origin, sub, job):
         return 0
@@ -204,7 +264,11 @@ async def _push_summary(
 
     if job.summary_status != "ready":
         try:
-            note = await services.orchestrator.generate(f"https://www.bilibili.com/video/{job.bvid}")
+            url = f"https://www.bilibili.com/video/{job.bvid}"
+            if subtitles is None:
+                note = await services.orchestrator.generate(url)
+            else:
+                note = await services.orchestrator.generate(url, subtitles=subtitles)
             if not note.markdown.strip():
                 raise ValueError("empty summary")
             video_info = asdict(note.video_info)
@@ -221,6 +285,17 @@ async def _push_summary(
                 if exc.api_code is not None:
                     detail += f" api_code={exc.api_code}"
             services.logger.warning(f"subscription summary generation failed: {detail}")
+            if (
+                isinstance(exc, BCutStageError) and exc.http_status == 412
+                and not force and job.summary_attempts == 1
+                and getattr(services, "scheduler", None) and services.scheduler.is_running()
+            ):
+                now = time.time()
+                job.subtitle_check_at = now + _SUBTITLE_CHECKS[0]
+                job.summary_next_retry_at = now + _ASR_COOLDOWN
+                if await _save_progress(services, origin, sub, job):
+                    services.logger.info("BCut HTTP 412; waiting for platform subtitles before retry")
+                return int(job.status == "completed")
             if await _save_progress(services, origin, sub, job):
                 await _notify_failure(services, origin, sub, job, summary=True)
             return int(job.status == "completed")

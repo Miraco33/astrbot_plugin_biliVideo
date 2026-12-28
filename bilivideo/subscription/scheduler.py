@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import random
+import time
 from collections.abc import Awaitable, Callable
 
 from ..core.logging import get_logger
@@ -33,7 +34,9 @@ class CheckScheduler:
         source: str = "video",
         startup_delay: float = 10.0,
         per_request_pause: float = 2.0,
+        recover: Callable[[], Awaitable[float | None]] | None = None,
     ) -> None:
+        self._recover = recover
         self._manager = manager
         self._callback = callback
         self._interval = interval_seconds
@@ -87,9 +90,26 @@ class CheckScheduler:
                 logger.error(f"{self._source} scheduler iteration failed: {type(exc).__name__}")
             jitter = random.uniform(0, max(1.0, self._interval * 0.05))
             try:
-                await asyncio.sleep(self._interval + jitter)
+                await self._wait_for_scan(self._interval + jitter)
             except asyncio.CancelledError:
                 return
+
+    async def _wait_for_scan(self, delay: float) -> None:
+        """Run due recovery work without advancing or resetting the discovery clock."""
+        until = time.monotonic() + delay
+        while self._running and self._recover is not None:
+            try:
+                next_check = await self._recover()
+            except Exception as exc:
+                logger.warning(f"subtitle recovery failed: {type(exc).__name__}")
+                break
+            remaining = until - time.monotonic()
+            if next_check is None or remaining <= 0:
+                break
+            await asyncio.sleep(min(remaining, max(1.0, next_check - time.time())))
+            if time.monotonic() >= until:
+                return
+        await asyncio.sleep(max(0.0, until - time.monotonic()))
 
     async def _scan_all(self) -> int:
         all_subs = await self._manager.all_subscriptions()

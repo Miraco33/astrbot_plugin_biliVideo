@@ -186,6 +186,17 @@ class SubscriptionManager:
 
         await self._store.mutate(_mutate)
 
+    async def pending_subtitle_checks(self) -> list[tuple[float, str, str, str]]:
+        """Snapshot only the keys. Callers re-read the job under its delivery lock."""
+        data = await self._store.read()
+        return sorted(
+            (job["subtitle_check_at"], origin, mid, bvid)
+            for origin, channels in data.get("delivery_jobs", {}).items()
+            for mid, jobs in channels.items()
+            for bvid, job in jobs.items()
+            if job.get("subtitle_check_at") and job.get("status") == "retry"
+        )
+
     async def get_delivery_jobs(self, origin: str, mid: str) -> list[DeliveryJob]:
         data = await self._store.read()
         jobs = data.get("delivery_jobs", {}).get(origin, {}).get(mid, {})

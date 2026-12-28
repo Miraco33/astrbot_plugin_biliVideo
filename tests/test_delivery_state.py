@@ -369,6 +369,87 @@ async def test_summary_failure_logs_only_safe_fields(services, error, expected):
     assert (await job_of(services)).summary_error_kind == type(error).__name__
 
 
+async def _defer_412(services, monkeypatch):
+    sub = await seed(services)
+    services.scheduler = SimpleNamespace(is_running=lambda: True)
+    services.pipeline = SimpleNamespace(fetch_subtitles=AsyncMock(return_value=None))
+    services.config.subtitle_langs = ("zh",)
+    clock = [10000.0]
+    monkeypatch.setattr(push, "time", SimpleNamespace(time=lambda: clock[0]))
+    services.orchestrator.generate.side_effect = BCutStageError(
+        "query_result", "precondition_failed", http_status=412
+    )
+    await push.push_callback(services, ORIGIN, sub)
+    assert len(sent_messages(services)) == 1
+    assert await push.recover_subtitles(services) == 10300
+    services.pipeline.fetch_subtitles.assert_not_awaited()
+    return clock
+
+
+@pytest.mark.asyncio
+async def test_late_subtitles_survive_reload_without_duplicate_send(services, monkeypatch, tmp_path):
+    clock = await _defer_412(services, monkeypatch)
+    services.subscription_manager = SubscriptionManager(str(tmp_path))
+    clock[0] += 300
+    assert await push.recover_subtitles(services) == 10900
+    assert (await job_of(services)).summary_attempts == 1
+    transcript = SimpleNamespace(has_content=True, segments=["synthetic"])
+    services.pipeline.fetch_subtitles.return_value = transcript
+    services.orchestrator.generate.side_effect = None
+    clock[0] += 600
+    await asyncio.gather(push.recover_subtitles(services), push.recover_subtitles(services))
+    services.orchestrator.generate.assert_awaited_with(
+        f"https://www.bilibili.com/video/{VIDEO.bvid}", subtitles=transcript
+    )
+    assert await push.recover_subtitles(services) is None
+    job = await push.retry_video_delivery(services, ORIGIN, MID, VIDEO.bvid)
+    assert job.status == "completed" and job.summary_attempts == 2
+    assert job.summary_delivered == [ORIGIN] and not job.summary_notified
+    assert len(sent_messages(services)) == 2
+    assert services.orchestrator.generate.await_count == 2
+    assert push.get_latest_videos.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_412_without_subtitles_retries_after_cooldown_and_reports(services, monkeypatch):
+    clock = await _defer_412(services, monkeypatch)
+    clock[0] += 300
+    assert await push.recover_subtitles(services) == 10900
+    clock[0] += 600
+    assert await push.recover_subtitles(services) == 11800
+    assert services.orchestrator.generate.await_count == 1
+    assert services.pipeline.fetch_subtitles.await_count == 2
+    clock[0] += 900
+    assert await push.recover_subtitles(services) is None
+    job = await job_of(services)
+    assert job.summary_attempts == 2 and not job.subtitle_check_at
+    assert job.status == "retry" and job.summary_notified == [ORIGIN]
+    assert "生成失败" in sent_messages(services)[-1][1]
+    assert await push.recover_subtitles(services) is None
+
+
+@pytest.mark.asyncio
+async def test_412_manual_retry_clears_wait(services, monkeypatch):
+    clock = await _defer_412(services, monkeypatch)
+    services.orchestrator.generate.side_effect = None
+    job = await push.retry_video_delivery(services, ORIGIN, MID, VIDEO.bvid)
+    assert job.status == "completed" and not job.subtitle_check_at
+    clock[0] += 901
+    assert await push.recover_subtitles(services) is None
+    services.pipeline.fetch_subtitles.assert_not_awaited()
+    assert len(sent_messages(services)) == 2
+
+
+@pytest.mark.asyncio
+async def test_412_unsubscribe_before_probe(services, monkeypatch):
+    clock = await _defer_412(services, monkeypatch)
+    await services.subscription_manager.remove_subscription(ORIGIN, MID)
+    clock[0] += 301
+    assert await push.recover_subtitles(services) is None
+    services.pipeline.fetch_subtitles.assert_not_awaited()
+    assert len(sent_messages(services)) == 1
+
+
 @pytest.mark.asyncio
 async def test_existing_job_retries_when_discovery_fails(services, monkeypatch):
     sub = await seed(services)
