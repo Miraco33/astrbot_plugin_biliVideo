@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
@@ -9,7 +10,7 @@ import os
 import threading
 import time
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -181,6 +182,28 @@ class _UploadPart(io.RawIOBase):
         return block
 
 
+@dataclass(repr=False)
+class _Progress:
+    """Private, single-consumer continuation. Never serialize signed URLs or task IDs."""
+
+    expires: float
+    meta: dict[str, Any] | None = None
+    etags: list[str] = field(default_factory=list)
+    task_id: str | None = None
+
+
+def _audio_key(path: str, operation: _Operation) -> bytes:
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as stream:
+            while block := stream.read(1024 * 1024):
+                operation.check("read_audio")
+                digest.update(block)
+    except OSError:
+        raise BCutStageError("read_audio", "audio_read_failed") from None
+    return digest.digest()
+
+
 class BCutTranscriber:
     """Synchronous ASR; timeout is shared by upload, requests and polling."""
 
@@ -188,6 +211,30 @@ class BCutTranscriber:
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be finite and positive")
         self.timeout_seconds = float(timeout_seconds)
+        self._pending: dict[bytes, _Progress] = {}
+        self._lock = threading.Lock()
+
+    def _take(self, key: bytes) -> _Progress:
+        now = time.monotonic()
+        with self._lock:
+            self._pending = {k: v for k, v in self._pending.items() if v.expires > now}
+            return self._pending.pop(key, None) or _Progress(now + 3600)
+
+    def _retain(self, key: bytes, progress: _Progress, error: BCutStageError) -> None:
+        transient = (
+            error.category in {"network_failure", "timed_out"} or error.http_status in _RETRYABLE_STATUS
+        )
+        can_resume = (
+            (error.stage == "upload_part" and progress.etags)
+            or (error.stage == "query_result" and progress.task_id)
+        )
+        if not transient or not can_resume:
+            return
+        with self._lock:
+            if len(self._pending) >= 4:
+                self._pending.pop(next(iter(self._pending)))
+            self._pending[key] = progress
+
 
     def _operation(self, cancel_event: threading.Event | None) -> _Operation:
         return _Operation(time.monotonic() + self.timeout_seconds, cancel_event)
@@ -197,10 +244,25 @@ class BCutTranscriber:
     ) -> TranscriptResult:
         operation = self._operation(cancel_event)
         operation.check("read_audio")
-        with requests.Session() as session:
-            payload = self._upload(session, file_path, cancel_event, operation=operation)
-            task_id = self._create_task(session, payload["download_url"], operation=operation)
-            data = self._await_result(session, task_id, cancel_event, operation=operation)
+        key = _audio_key(file_path, operation)
+        progress = self._take(key)
+        try:
+            with requests.Session() as session:
+                if progress.task_id is None:
+                    payload = self._upload(
+                        session, file_path, cancel_event, operation=operation, progress=progress
+                    )
+                    progress.meta = None
+                    progress.etags.clear()
+                    progress.task_id = self._create_task(
+                        session, payload["download_url"], operation=operation
+                    )
+                else:
+                    logger.info("BCut resuming result query")
+                data = self._await_result(session, progress.task_id, cancel_event, operation=operation)
+        except BCutStageError as exc:
+            self._retain(key, progress, exc)
+            raise
         operation.check("parse_result")
         return self._parse_result(data, operation)
 
@@ -221,9 +283,13 @@ class BCutTranscriber:
             body = kwargs.get("data")
             if isinstance(body, _UploadPart):
                 body.seek(0)
+            # Separate connect and socket inactivity limits on large PUTs.
+            timeout = (min(8.0, remaining), min(30.0, remaining)) if method == "put" else min(15.0, remaining)
             try:
-                response = getattr(session, method)(url, timeout=min(15.0, remaining), **kwargs)
-            except (requests.ConnectionError, requests.Timeout):
+                response = getattr(session, method)(url, timeout=timeout, **kwargs)
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                kind = "timeout" if isinstance(exc, requests.Timeout) else "connection"
+                logger.warning(f"BCut stage={stage} attempt={attempt + 1}/{attempts} network={kind}")
                 error = BCutStageError(stage, "network_failure")
             except requests.RequestException:
                 raise BCutStageError(stage, "request_failed") from None
@@ -285,15 +351,18 @@ class BCutTranscriber:
         cancel_event: threading.Event | None = None,
         *,
         operation: _Operation | None = None,
+        progress: _Progress | None = None,
     ) -> dict[str, Any]:
         operation = operation or self._operation(cancel_event)
         operation.check("read_audio")
+        started = time.monotonic()
+        progress = progress or _Progress(started + 3600)
         try:
             with open(file_path, "rb") as stream:
                 size = os.fstat(stream.fileno()).st_size
                 if size <= 0:
                     raise BCutStageError("read_audio", "empty_audio")
-                meta = self._post_json(
+                meta = progress.meta or self._post_json(
                     session,
                     ENDPOINT_CREATE,
                     {
@@ -306,8 +375,12 @@ class BCutTranscriber:
                     operation=operation,
                 )
                 urls, per_size = self._upload_spec(meta, size)
-                etags: list[str] = []
-                for index, url in enumerate(urls):
+                progress.meta = meta
+                etags = progress.etags
+                resumed = len(etags)
+                logger.info(f"BCut upload bytes={size} parts={len(urls)} confirmed={resumed}")
+                for index in range(resumed, len(urls)):
+                    url = urls[index]
                     operation.check("upload_part")
                     start = index * per_size
                     part = _UploadPart(stream, start, min(per_size, size - start), operation)
@@ -328,6 +401,9 @@ class BCutTranscriber:
                     if not isinstance(etag, str) or not etag.strip('" '):
                         raise BCutStageError("upload_part", "missing_etag")
                     etags.append(etag.strip('" '))
+                    if len(etags) % 4 == 0 or len(etags) == len(urls):
+                        elapsed = time.monotonic() - started
+                        logger.info(f"BCut confirmed={len(etags)}/{len(urls)} elapsed={elapsed:.1f}s")
                 if os.fstat(stream.fileno()).st_size != size:
                     raise BCutStageError("read_audio", "audio_changed")
         except OSError:
@@ -418,7 +494,8 @@ class BCutTranscriber:
                 raise BCutStageError("query_result", "task_failed")
             if attempt and attempt % 30 == 0:
                 logger.info(f"BCut polling {attempt}/{POLL_MAX_TRIES}")
-            operation.wait(POLL_INTERVAL_SECONDS, "query_result")
+            interval = POLL_INTERVAL_SECONDS * min(5, 1 + attempt // 10)
+            operation.wait(interval, "query_result")
         raise BCutStageError("query_result", "timed_out")
 
     def _post_json(

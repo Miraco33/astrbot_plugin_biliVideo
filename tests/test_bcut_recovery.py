@@ -315,3 +315,118 @@ def test_service_urls_preserve_http_and_https_without_userinfo() -> None:
         "https://@example.invalid/mock-upload",
     ):
         assert not bcut._valid_url(url)
+
+
+class _Transfer(_Session):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def put(self, url, **kwargs):
+        data = kwargs["data"]
+        self.blocks.append(data.read())
+        return super().put(url, **kwargs)
+
+    def __init__(self, replies):
+        super().__init__(replies)
+        self.blocks = []
+
+
+def _ok(**data):
+    return _Response({"code": 0, "data": data})
+
+
+def _done():
+    return _ok(state=4, result=json.dumps({"utterances": [{"transcript": "speech"}]}))
+
+
+@pytest.fixture
+def transfer(tmp_path, monkeypatch):
+    path = tmp_path / "audio.mp3"
+    path.write_bytes(b"abcdef")
+    session = _Transfer([_ok(**_meta(6, 3)), _Response(etag="first")])
+    monkeypatch.setattr(bcut.requests, "Session", lambda: session)
+    monkeypatch.setattr(bcut.time, "sleep", lambda _seconds: None)
+    return BCutTranscriber(), session, str(path)
+
+
+def test_resume_confirmed_parts_in_order(transfer):
+    provider, session, path = transfer
+    session.replies.extend([requests.Timeout()] * 3)
+    with pytest.raises(BCutStageError, match="network_failure"):
+        provider.transcribe(path)
+    assert session.calls[1][2]["timeout"] == (8, 30)
+    session.replies.extend([
+        _Response(etag="second"), _ok(download_url=_FAKE_URL), _ok(task_id="task"), _done(),
+    ])
+    assert provider.transcribe(path).full_text == "speech"
+    assert session.blocks == [b"abc", b"def", b"def", b"def", b"def"]
+    assert json.loads(session.calls[-3][2]["data"])["Etags"] == "first,second"
+    assert not provider._pending
+
+
+@pytest.mark.parametrize("change", ["expired", "different_bytes", "permanent_error"])
+def test_invalid_progress_never_skips_bytes(transfer, change, monkeypatch):
+    provider, session, path = transfer
+    now = [0.0]
+    monkeypatch.setattr(bcut.time, "monotonic", lambda: now[0])
+    failures = [_Response(status=412)] if change == "permanent_error" else [requests.Timeout()] * 3
+    session.replies.extend(failures)
+    with pytest.raises(BCutStageError):
+        provider.transcribe(path)
+    if change == "expired":
+        now[0] += 3601
+    if change == "different_bytes":
+        with open(path, "wb") as stream:
+            stream.write(b"ghijkl")
+    session.replies.append(_Response(status=412))
+    with pytest.raises(BCutStageError, match="create_resource"):
+        provider.transcribe(path)
+    assert session.calls[-1][1] == bcut.ENDPOINT_CREATE
+
+
+def test_resume_query_avoids_all_uploads_and_stops_on_rejection(transfer):
+    provider, session, path = transfer
+    session.replies.extend([
+        _Response(), _ok(download_url=_FAKE_URL), _ok(task_id=42), *[requests.ConnectionError()] * 3,
+    ])
+    with pytest.raises(BCutStageError, match="query_result"):
+        provider.transcribe(path)
+    session.replies.append(_Response(status=412))
+    with pytest.raises(BCutStageError, match="precondition_failed"):
+        provider.transcribe(path)
+    assert session.calls[-1][0] == "get"
+    assert session.calls[-1][2]["params"]["task_id"] == "42"
+    assert len(session.blocks) == 2
+    assert not provider._pending
+
+
+def test_slow_polling_stays_bounded(monkeypatch):
+    waits = []
+    monkeypatch.setattr(bcut.time, "sleep", waits.append)
+    session = _Session([_result(1) for _ in range(55)] + [_result()])
+    BCutTranscriber()._await_result(session, "task")
+    assert waits == [1] * 10 + [2] * 10 + [3] * 10 + [4] * 10 + [5] * 15
+
+
+def test_progress_is_bounded_and_consumed_once():
+    provider = BCutTranscriber()
+    keys = [bytes([i]) for i in range(5)]
+    for key in keys:
+        progress = provider._take(key)
+        progress.task_id = "mock-task"
+        provider._retain(key, progress, BCutStageError("query_result", "network_failure"))
+    assert len(provider._pending) == 4
+    assert provider._take(keys[0]).task_id is None
+    assert provider._take(keys[-1]).task_id == "mock-task"
+    assert provider._take(keys[-1]).task_id is None
+
+
+def test_cancelled_upload_never_retains_authorization(transfer):
+    provider, session, path = transfer
+    session.replies.append(BCutStageError("upload_part", "cancelled"))
+    with pytest.raises(BCutStageError, match="cancelled"):
+        provider.transcribe(path)
+    assert not provider._pending

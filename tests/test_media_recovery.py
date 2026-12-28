@@ -90,7 +90,12 @@ def test_download_refreshes_source_once_and_continues_partial(tmp_path, monkeypa
     assert not Path(result.file_path).parent.exists()
 
 
-def test_bilibili_audio_uses_bounded_http_ranges(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("speech", "quality", "rate", "mono"),
+    [(False, "medium", "64", False), (True, "medium", "32", True),
+     (True, "fast", "32", True), (True, "slow", "128", False)],
+)
+def test_bilibili_audio_uses_bounded_http_ranges(tmp_path, monkeypatch, *, speech, quality, rate, mono):
     class FakeDL:
         def __init__(self, opts):
             self.opts = opts
@@ -103,13 +108,18 @@ def test_bilibili_audio_uses_bounded_http_ranges(tmp_path, monkeypatch):
 
         def extract_info(self, url, download=True):
             assert 0 < self.opts["http_chunk_size"] < 60 * 1024 * 1024
+            assert self.opts["postprocessors"][0]["preferredquality"] == rate
+            args = self.opts.get("postprocessor_args", {}).get("extractaudio+ffmpeg_o")
+            assert args == (["-ac", "1", "-ar", "16000"] if mono else None)
             root = Path(self.opts["outtmpl"]).parent
             (root / "sample.mp3").write_bytes(b"complete")
             return {"id": "sample"}
 
     monkeypatch.setattr(module.yt_dlp, "YoutubeDL", FakeDL)
     monkeypatch.setattr(module, "_ffmpeg_location", lambda: None)
-    result = YtDlpDownloader(tmp_path).download_audio("https://www.bilibili.com/video/BV1xx411c7mD")
+    result = YtDlpDownloader(tmp_path).download_audio(
+        "https://www.bilibili.com/video/BV1xx411c7mD", quality=quality, speech_only=speech
+    )
     assert Path(result.file_path).read_bytes() == b"complete"
 
 

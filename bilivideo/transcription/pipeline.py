@@ -73,6 +73,7 @@ class TranscriptPipeline:
             lambda: self._downloader.download_audio(
                 video_url,
                 quality=quality,
+                speech_only=True,
                 cancel_event=download_cancel,
                 timeout_seconds=self._download_timeout,
                 max_duration_minutes=self._max_duration,

@@ -182,6 +182,7 @@ class YtDlpDownloader:
         *,
         output_dir: str | Path | None = None,
         quality: str = "fast",
+        speech_only: bool = False,
         cancel_event: threading.Event | None = None,
         timeout_seconds: float = 150,
         max_duration_minutes: int = 180,
@@ -246,6 +247,10 @@ class YtDlpDownloader:
         }
         if detect_platform(video_url) == "bilibili":
             opts["http_chunk_size"] = _BILIBILI_HTTP_CHUNK_BYTES
+            if speech_only and quality in {"fast", "medium"}:
+                # Convert once in yt-dlp. Keep the selected source tier and standalone downloads intact.
+                opts["postprocessors"][0]["preferredquality"] = "32"
+                opts["postprocessor_args"] = {"extractaudio+ffmpeg_o": ["-ac", "1", "-ar", "16000"]}
         cookiefile = self._cookiefile_for(video_url)
         if cookiefile:
             opts["cookiefile"] = cookiefile
