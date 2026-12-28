@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-28 · QQ 动态卡片
+
+基于 4e2f99e。动态正文与链接同发，配图排在卡片之后。视频流程不变，无需迁移订阅数据。522 项测试、Ruff 和发布检查通过。隔离验证确认 QQ 单条消息与合并转发的组件顺序，实际客户端收件待自然推送验证。回滚时还原动态投递与消息构建代码并重载插件。
+
 All notable changes to this plugin are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).

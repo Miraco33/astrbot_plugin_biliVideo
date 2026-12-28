@@ -212,18 +212,18 @@ def _summary_nodes(
 
 
 def build_dynamic_forward_nodes(
-    text: str,
+    header: list[Any],
     images: Sequence[bytes],
     *,
     bot_name: str,
     bot_uin: str,
 ) -> Any:
-    """Pack one node per dynamic image followed by the original push text."""
+    """Put the card and link in the first node, then one node per original image."""
     if Node is None:
         raise RuntimeError("AstrBot message components are unavailable")
 
-    nodes = [Node(content=[Image.fromBytes(image)], name=bot_name, uin=bot_uin) for image in images]
-    nodes.append(Node(content=[Plain(text)], name=bot_name, uin=bot_uin))
+    nodes = [Node(content=header, name=bot_name, uin=bot_uin)]
+    nodes.extend(Node(content=[Image.fromBytes(image)], name=bot_name, uin=bot_uin) for image in images)
     return Nodes(nodes=nodes)
 
 

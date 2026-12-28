@@ -49,8 +49,15 @@ def test_dynamic_notice_displays_published_time_in_beijing() -> None:
 
 @pytest.fixture
 def services(tmp_path, monkeypatch):
-    monkeypatch.setattr(push, "MessageChain", lambda **kwargs: kwargs)
+    class Chain(dict):
+        @property
+        def chain(self):
+            return self["chain"]
+
     monkeypatch.setattr(push, "Plain", lambda value: value)
+    monkeypatch.setattr(push, "Image", SimpleNamespace(fromBytes=lambda png: png))
+    monkeypatch.setattr(push, "render_card", AsyncMock(return_value=b"card"))
+    monkeypatch.setattr(push, "MessageChain", lambda **kwargs: Chain(**kwargs))
     monkeypatch.setattr(push, "get_latest_dynamics", AsyncMock(return_value=[dynamic()]))
     return SimpleNamespace(
         subscription_manager=SubscriptionManager(str(tmp_path)),
@@ -103,6 +110,24 @@ async def test_partial_dynamic_delivery_resumes_without_resending_receipt(servic
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True])
+async def test_onebot_dynamic_card_in_one_message(services, failed):
+    sub = await subscribe(services)
+    services.astrbot_context.get_platform_inst = lambda _: SimpleNamespace(
+        meta=lambda: SimpleNamespace(name="aiocqhttp")
+    )
+    if failed:
+        push.render_card.side_effect = TimeoutError
+    assert await push.dynamic_push_callback(services, ORIGIN, sub) == 1
+    services.astrbot_context.send_message.assert_awaited_once()
+    chain = services.astrbot_context.send_message.await_args.args[1]["chain"]
+    if failed:
+        assert len(chain) == 1 and chain[0].endswith(dynamic().url)
+    else:
+        assert chain == [b"card", "\n" + dynamic().url]
+
+
+@pytest.mark.asyncio
 async def test_onebot_image_dynamic_sends_a_single_forward_and_persists_receipt(services, monkeypatch):
     sub = await subscribe(services)
     url = "https://i0.hdslb.com/bfs/new_dyn/photo.png"
@@ -120,8 +145,8 @@ async def test_onebot_image_dynamic_sends_a_single_forward_and_persists_receipt(
 
     lookup.assert_called_once_with(ORIGIN)
     download.assert_awaited_once_with([url])
-    text, images = build.call_args.args
-    assert "北京时间 " in text and text.endswith(item.url)
+    header, images = build.call_args.args
+    assert header == [b"card", "\n" + item.url]
     assert images == [b"sample"]
     services.astrbot_context.send_message.assert_awaited_once_with(ORIGIN, {"chain": [build.return_value]})
     (job,) = await services.subscription_manager.get_dynamic_jobs(ORIGIN, MID)

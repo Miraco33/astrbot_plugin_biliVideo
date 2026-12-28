@@ -161,20 +161,23 @@ def test_raises_without_astrbot(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
 
-def test_dynamic_forward_puts_each_image_before_original_text(stub_components: None) -> None:
+def test_dynamic_forward_puts_card_and_link_before_images(stub_components: None) -> None:
     images = (b"first image", b"second image")
     text = "Name\n2026-11-27 10:00:00\n\nBody\nhttps://example.com/post"
 
-    result = forward.build_dynamic_forward_nodes(text, images, bot_name="bot", bot_uin="42")
+    result = forward.build_dynamic_forward_nodes(
+        [_Image.fromBytes(b"card"), _Plain(text)], images, bot_name="bot", bot_uin="42"
+    )
 
     assert isinstance(result, _Nodes)
     assert len(result.nodes) == 3
     assert all(node.name == "bot" and node.uin == "42" for node in result.nodes)
-    first, second, last = (node.content for node in result.nodes)
-    assert len(first) == len(second) == len(last) == 1
+    header, first, second = (node.content for node in result.nodes)
+    assert len(first) == len(second) == 1
+    assert header[0].source == b"card"
     assert isinstance(first[0], _Image) and first[0].source == images[0]
     assert isinstance(second[0], _Image) and second[0].source == images[1]
-    assert isinstance(last[0], _Plain) and last[0].text == text
+    assert isinstance(header[1], _Plain) and header[1].text == text
 
 
 def test_single_video_with_header(stub_components: None) -> None:

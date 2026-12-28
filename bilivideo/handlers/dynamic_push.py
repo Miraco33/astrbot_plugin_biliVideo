@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from ..api.dynamic_images import download_dynamic_images
 from ..api.endpoints import get_latest_dynamics
 from ..core.exceptions import BiliVideoError, RiskControlError
+from ..messaging.dynamic_card import render_card
 from ..messaging.forward import build_dynamic_forward_nodes
 from ..services import BiliVideoServices
 from ..subscription.dynamic_delivery import DynamicDeliveryJob
@@ -17,9 +18,9 @@ from ..subscription.manager import Subscription
 
 try:
     from astrbot.api.event import MessageChain  # type: ignore[import]
-    from astrbot.api.message_components import Plain  # type: ignore[import]
+    from astrbot.api.message_components import Image, Plain  # type: ignore[import]
 except ImportError:  # pragma: no cover - offline test environment
-    Plain = MessageChain = None  # type: ignore[assignment]
+    Image = Plain = MessageChain = None  # type: ignore[assignment]
 
 MAX_JOBS_PER_CHECK = 5
 MAX_TEXT_LENGTH = 500
@@ -119,6 +120,7 @@ async def _deliver_dynamic(
     text = _dynamic_text(sub, job)
     plain_message = MessageChain(chain=[Plain(text)])
     forward_message = None
+    card_message = None
     image_error = ""
     for target in job.targets:
         if target in job.delivered or target in job.withdrawn:
@@ -128,7 +130,25 @@ async def _deliver_dynamic(
         if target in job.withdrawn:
             continue
         message = plain_message
-        use_forward = bool(job.image_urls) and _is_onebot_target(services, target)
+        onebot = _is_onebot_target(services, target)
+        use_forward = bool(job.image_urls) and onebot
+        if onebot and card_message is None:
+            try:
+                published = datetime.fromtimestamp(job.pubdate, tz=BEIJING_TIMEZONE)
+                png = await asyncio.wait_for(
+                    render_card(sub.name.strip() or "UP 主", job.text, f"{published:%Y/%m/%d %H:%M}"),
+                    timeout=25,
+                )
+                card_message = MessageChain(chain=[Image.fromBytes(png), Plain("\n" + job.url)])
+            except Exception as exc:
+                services.logger.warning(f"dynamic card unavailable, using text: {type(exc).__name__}")
+                card_message = plain_message
+            if not await _refresh_targets(services, origin, sub.mid, job):
+                return False
+            if target in job.withdrawn:
+                continue
+        if onebot:
+            message = card_message
         if use_forward:
             if image_error:
                 job.error_kind = image_error
@@ -137,7 +157,7 @@ async def _deliver_dynamic(
                 try:
                     images = await download_dynamic_images(job.image_urls)
                     forward = build_dynamic_forward_nodes(
-                        text, images, bot_name=services.config.forward_bot_name,
+                        message.chain, images, bot_name=services.config.forward_bot_name,
                         bot_uin=services.config.forward_bot_uin,
                     )
                     forward_message = MessageChain(chain=[forward])
